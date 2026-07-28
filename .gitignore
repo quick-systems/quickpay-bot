@@ -1,0 +1,13 @@
+node_modules/
+
+# env files (the example is committed, real ones never are)
+.env*
+!.env.example
+
+# local-only production runbook (contains deployment specifics, not for GitHub)
+PRODUCTION.md
+
+# misc
+.DS_Store
+npm-debug.log*
+*.log
