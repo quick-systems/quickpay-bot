@@ -47,8 +47,20 @@ function gap() {
   return new SeparatorBuilder().setDivider(false).setSpacing(SeparatorSpacingSize.Small);
 }
 
-/** Text with a link button pinned to its right. */
+/** Discord rejects a link button whose URL is longer than this. */
+const MAX_BUTTON_URL = 512;
+
+/**
+ * Text with a link button pinned to its right.
+ *
+ * Stripe's hosted checkout URLs carry a long `#fid…` fragment and can run past
+ * Discord's 512 character button limit, which the API rejects outright. When
+ * the URL does not fit, the link is rendered inline as markdown instead so the
+ * buyer still gets something clickable.
+ */
 function linkSection(body, { label, url }) {
+  if (url.length > MAX_BUTTON_URL) return text(`${body}\n\n**[${label}](${url})**`);
+
   return new SectionBuilder()
     .addTextDisplayComponents(text(body))
     .setButtonAccessory(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(label).setURL(url));
@@ -101,6 +113,7 @@ module.exports = {
   RED,
   GREEN,
   V2,
+  MAX_BUTTON_URL,
   text,
   divider,
   gap,
