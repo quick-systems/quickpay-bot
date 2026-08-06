@@ -30,6 +30,12 @@ if (!TOKEN) {
   process.exit(1);
 }
 
+// A stray rejection anywhere would otherwise exit the process and drop every
+// pending checkout with it. Log it and keep the bot online.
+process.on("unhandledRejection", (reason) => {
+  console.error("unhandled rejection:", reason);
+});
+
 const commands = [
   new SlashCommandBuilder()
     .setName("buy")
@@ -211,20 +217,24 @@ client.on(Events.GuildDelete, (guild) => {
 
 client.on(Events.InteractionCreate, async (interaction) => {
   try {
+    // Every handler is awaited: returning the promise instead would let a
+    // rejection escape this try/catch and take the whole process down.
     if (interaction.isChatInputCommand()) {
-      if (interaction.commandName === "help") return help(interaction);
-      if (interaction.commandName === "dashboard") return dashboard(interaction);
-      if (interaction.commandName === "buy") return buy(interaction);
+      if (interaction.commandName === "help") return await help(interaction);
+      if (interaction.commandName === "dashboard") return await dashboard(interaction);
+      if (interaction.commandName === "buy") return await buy(interaction);
     } else if (interaction.isStringSelectMenu() && interaction.customId.startsWith("qp_buy")) {
-      return handleBuySelect(interaction);
+      return await handleBuySelect(interaction);
     }
   } catch (error) {
     console.error("interaction error:", error);
-    if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
-      interaction
-        .reply({ content: "Something went wrong.", flags: MessageFlags.Ephemeral })
-        .catch(() => {});
-    }
+    if (!interaction.isRepliable()) return;
+    const payload = message(errorPanel("Something went wrong. Try again in a moment."));
+    const respond =
+      interaction.replied || interaction.deferred
+        ? interaction.editReply(payload)
+        : interaction.reply({ ...payload, flags: payload.flags | MessageFlags.Ephemeral });
+    respond.catch(() => {});
   }
 });
 
