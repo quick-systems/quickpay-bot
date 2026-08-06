@@ -15,7 +15,17 @@ const {
 } = require("discord.js");
 
 const { api, BASE } = require("./api");
-const { GREEN, divider, ephemeral, errorPanel, linkSection, message, panel, row } = require("./ui");
+const {
+  GREEN,
+  RED,
+  divider,
+  ephemeral,
+  errorPanel,
+  linkSection,
+  message,
+  panel,
+  row,
+} = require("./ui");
 
 const TOKEN = process.env.DISCORD_TOKEN;
 const DASH_URL = BASE + "/dash";
@@ -103,6 +113,9 @@ async function markDelivered(saleId) {
  * the role (if any) and DMs the delivery message (if any), then marks the sale
  * delivered. Role failures are left undelivered so they retry once the seller
  * fixes the bot's permissions or role order; DM failures do not block.
+ *
+ * The same poll carries checkouts that ended without a sale, which is how a
+ * canceled or expired payment reaches the buyer's message.
  */
 async function deliverPending() {
   if (Date.now() < backoffUntil) return;
@@ -114,6 +127,8 @@ async function deliverPending() {
     return;
   }
   backoffUntil = 0;
+
+  await announceCheckouts(data.checkouts);
 
   for (const d of data.deliveries) {
     // Handed out already on an earlier tick; the backend just never heard.
@@ -179,6 +194,60 @@ async function deliverPending() {
   for (const [key, value] of pendingInteractions) {
     if (value.at < cutoff) pendingInteractions.delete(key);
   }
+}
+
+/**
+ * Corrects the buyer's checkout message once a payment is canceled or its link
+ * expires. Neither outcome produces a sale, so without this the "Almost there"
+ * card would sit there offering a button that goes nowhere.
+ *
+ * Each one is acknowledged whether or not the message could be edited: a buyer
+ * whose message is gone (or whose interaction token has lapsed) has nothing
+ * left to correct, and leaving it unacknowledged would replay it every tick.
+ */
+async function announceCheckouts(checkouts) {
+  if (!Array.isArray(checkouts)) return;
+
+  for (const c of checkouts) {
+    const pending = pendingInteractions.get(c.discord_user_id);
+    if (pending) {
+      // An expired link is dead for good. A canceled one is not: the session
+      // stays live, so the entry is kept and a payment made after all can still
+      // flip the same message to "payment complete".
+      if (c.status === "EXPIRED") pendingInteractions.delete(c.discord_user_id);
+      await pending.interaction.editReply(message(checkoutPanel(c))).catch(() => {});
+    }
+
+    const res = await api("/api/bot/checkouts/announced", {
+      method: "POST",
+      body: { pay_link_id: c.id },
+    });
+    if (res.error) console.error(`could not ack checkout ${c.id}:`, res.message);
+  }
+}
+
+/** What replaces "Almost there" when a checkout ends without a payment. */
+function checkoutPanel({ status, product }) {
+  const name = product ? `**${product}**` : "your order";
+
+  return panel(
+    status === "EXPIRED"
+      ? [
+          "## Payment link expired",
+          divider(),
+          `The link for ${name} timed out before it was paid, and nothing was charged.`,
+          divider(),
+          "-# Run `/buy` again to get a fresh link.",
+        ]
+      : [
+          "## Payment canceled",
+          divider(),
+          `Checkout for ${name} was closed and nothing was charged.`,
+          divider(),
+          "-# Run `/buy` again whenever you are ready.",
+        ],
+    { color: RED }
+  );
 }
 
 /** The DM a buyer gets once their purchase is handed out. */
