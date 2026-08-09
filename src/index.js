@@ -30,9 +30,6 @@ const {
 const TOKEN = process.env.DISCORD_TOKEN;
 const DASH_URL = BASE + "/dash";
 
-// Ephemeral checkout messages, keyed by buyer id, so delivery can edit them to
-// "payment complete". Discord interaction tokens are valid ~15 minutes; past
-// that the edit just fails and the DM is the confirmation instead.
 const pendingInteractions = new Map();
 
 if (!TOKEN) {
@@ -40,8 +37,6 @@ if (!TOKEN) {
   process.exit(1);
 }
 
-// A stray rejection anywhere would otherwise exit the process and drop every
-// pending checkout with it. Log it and keep the bot online.
 process.on("unhandledRejection", (reason) => {
   console.error("unhandled rejection:", reason);
 });
@@ -57,8 +52,6 @@ const commands = [
   new SlashCommandBuilder().setName("dashboard").setDescription("Get your quickpay dashboard link"),
 ].map((c) => c.toJSON());
 
-// Only the Guilds intent is needed: slash commands and join/leave events do not
-// require privileged message intents.
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
 async function registerCommands(appId) {
@@ -82,13 +75,6 @@ client.once(Events.ClientReady, async (c) => {
   setInterval(deliverPending, 15000);
 });
 
-/**
- * Sales already handed out by this process but not yet confirmed to the
- * backend. A failed confirmation must retry only the confirmation, never the
- * delivery: granting a role twice is harmless, but the DM is not idempotent,
- * and on a 15 second poll an unreachable backend would otherwise message the
- * buyer again every tick for as long as the outage lasted.
- */
 const awaitingCompletion = new Set();
 
 /** Set while the backend is unreachable, so an outage is not hammered. */
@@ -108,15 +94,6 @@ async function markDelivered(saleId) {
   return true;
 }
 
-/**
- * Polls quickpay for paid-but-undelivered purchases and hands them out: grants
- * the role (if any) and DMs the delivery message (if any), then marks the sale
- * delivered. Role failures are left undelivered so they retry once the seller
- * fixes the bot's permissions or role order; DM failures do not block.
- *
- * The same poll carries checkouts that ended without a sale, which is how a
- * canceled or expired payment reaches the buyer's message.
- */
 async function deliverPending() {
   if (Date.now() < backoffUntil) return;
 
@@ -153,8 +130,6 @@ async function deliverPending() {
       console.error(`role grant failed for sale ${d.sale_id}:`, error?.message || error);
     }
 
-    // Finalize only once the role part is done (a failed role grant stays
-    // pending and retries next poll). DM a single completion confirmation.
     if (!d.grant_role_id || roleOk) {
       const user = await client.users.fetch(d.discord_user_id).catch(() => null);
       if (user) {
@@ -182,8 +157,6 @@ async function deliverPending() {
           .catch(() => {}); // token expired (>15 min) - the DM already confirmed it
       }
 
-      // Record locally that the buyer has it before telling the backend, so a
-      // failed confirmation cannot cause a second delivery.
       awaitingCompletion.add(d.sale_id);
       await markDelivered(d.sale_id);
     }
@@ -196,24 +169,12 @@ async function deliverPending() {
   }
 }
 
-/**
- * Corrects the buyer's checkout message once a payment is canceled or its link
- * expires. Neither outcome produces a sale, so without this the "Almost there"
- * card would sit there offering a button that goes nowhere.
- *
- * Each one is acknowledged whether or not the message could be edited: a buyer
- * whose message is gone (or whose interaction token has lapsed) has nothing
- * left to correct, and leaving it unacknowledged would replay it every tick.
- */
 async function announceCheckouts(checkouts) {
   if (!Array.isArray(checkouts)) return;
 
   for (const c of checkouts) {
     const pending = pendingInteractions.get(c.discord_user_id);
     if (pending) {
-      // An expired link is dead for good. A canceled one is not: the session
-      // stays live, so the entry is kept and a payment made after all can still
-      // flip the same message to "payment complete".
       if (c.status === "EXPIRED") pendingInteractions.delete(c.discord_user_id);
       await pending.interaction.editReply(message(checkoutPanel(c))).catch(() => {});
     }
@@ -265,9 +226,6 @@ function deliveryPanel(d) {
   );
 }
 
-// Keep the backend's record of which servers have the bot in sync. `api`
-// resolves rather than rejecting, so failures are read off the result — a
-// .catch() here would never fire and every sync error would pass silently.
 async function syncGuild(guildId, fields, label) {
   const res = await api("/api/bot/guild", {
     method: "POST",
@@ -286,8 +244,6 @@ client.on(Events.GuildDelete, (guild) => {
 
 client.on(Events.InteractionCreate, async (interaction) => {
   try {
-    // Every handler is awaited: returning the promise instead would let a
-    // rejection escape this try/catch and take the whole process down.
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === "help") return await help(interaction);
       if (interaction.commandName === "dashboard") return await dashboard(interaction);
