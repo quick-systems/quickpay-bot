@@ -5,6 +5,7 @@ const { PermissionFlagsBits } = require("discord.js");
 const { GREEN, RED, divider, message, panel } = require("./ui");
 const { channelOverwriteBits, describeError, roleProblem } = require("./safety");
 const { DIVIDER, deliveryBlocks, noticeBlocks, revocationBlocks } = require("./format");
+const { createRemovalQueue } = require("./removals");
 
 const DISCORD = {
   UNKNOWN_GUILD: 10004,
@@ -21,6 +22,7 @@ const RETRY_MAX_MS = 15 * 60_000;
 const AWAIT_MAX_MS = 60 * 60_000;
 const NOTICES_PER_POLL = 20;
 const STATE_WARN_MS = 10 * 60_000;
+const ORPHAN_GIVE_UP_MS = 7 * 24 * 60 * 60_000;
 const DISPUTE_HOLDS = ["disputed", "dispute_lost"];
 const BUYER_MISSING = "The buyer is not in the server.";
 const DMS_CLOSED = "The user does not accept DMs from the bot.";
@@ -66,7 +68,7 @@ function revocationReason(r) {
   return r.refunded ? "refunded" : "expired";
 }
 
-function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
+function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue = createRemovalQueue(null) }) {
   const pendingInteractions = new Map();
   const awaitingCompletion = new Map();
   const deliveryRetry = new Map();
@@ -74,7 +76,9 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
   const noticeRetry = new Map();
 
   let backoffUntil = 0;
-  let ticking = false;
+  let ticking = null;
+  let stopping = false;
+  let lastPollAt = null;
   let stateWarnedAt = 0;
 
   function rememberCheckout(interaction, payLinkId) {
@@ -112,6 +116,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
         if (entry.guildId === guildId && entry.kind !== "member") map.delete(saleId);
       }
     }
+    removalQueue.release(guildId);
   }
 
   async function fetchGuild(guildId) {
@@ -309,15 +314,66 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
         !grantMemory.grantedFor(d.guild_id, d.discord_user_id, d.grant_role_id, d.sale_id));
     if (!botGrant || !d.grant_role_id || done.keep_role === true || !DISPUTE_HOLDS.includes(done.reason)) return;
 
+    await takeBackRole(d.sale_id, {
+      guildId: d.guild_id,
+      userId: d.discord_user_id,
+      roleId: d.grant_role_id,
+      reason: done.reason,
+    });
+  }
+
+  async function takeBackRole(saleId, job) {
+    let gone = null;
+    let failure = null;
     try {
-      const guild = await fetchGuild(d.guild_id);
-      const role = guild ? await fetchRole(guild, d.grant_role_id) : null;
-      const member = role ? await fetchMember(guild, d.discord_user_id) : null;
-      if (member?.roles.cache.has(role.id)) {
-        await member.roles.remove(role, `quickpay sale ${d.sale_id} held for a dispute`);
+      const guild = await fetchGuild(job.guildId);
+      const role = guild ? await fetchRole(guild, job.roleId) : null;
+      const member = role ? await fetchMember(guild, job.userId) : null;
+      if (!guild) gone = "the bot is not in the server anymore";
+      else if (!role) gone = "the role no longer exists";
+      else if (!member) gone = "the buyer is not in the server anymore";
+      else if (member.roles.cache.has(role.id)) {
+        await member.roles.remove(role, `quickpay sale ${saleId} held for a dispute`);
       }
     } catch (error) {
-      console.error(`could not take back the role for held sale ${d.sale_id}:`, describeError(error));
+      if (isCode(error, DISCORD.UNKNOWN_GUILD)) gone = "the bot is not in the server anymore";
+      else if (isCode(error, DISCORD.UNKNOWN_ROLE)) gone = "the role no longer exists";
+      else if (isCode(error, DISCORD.UNKNOWN_MEMBER, DISCORD.UNKNOWN_USER)) gone = "the buyer is not in the server anymore";
+      else failure = error;
+    }
+
+    if (!failure) {
+      if (gone) console.warn(`gave up taking back the role for held sale ${saleId}: ${gone}`);
+      removalQueue.done(saleId);
+      return true;
+    }
+
+    if (!removalQueue.has(saleId)) removalQueue.add(saleId, job);
+    const next = removalQueue.failed(saleId);
+    if (next?.expired) {
+      console.error(`gave up taking back the role for held sale ${saleId} after 30 days of failures:`, describeError(failure));
+      removalQueue.done(saleId);
+      return false;
+    }
+    const minutes = Math.max(1, Math.round((next?.delay ?? RETRY_MIN_MS) / 60_000));
+    console.error(`could not take back the role for held sale ${saleId}, will retry in ${minutes} min:`, describeError(failure));
+    return false;
+  }
+
+  function dropStaleRemovals(listedSales, granting) {
+    for (const [saleId, job] of removalQueue.list()) {
+      const roleKey = `${job.guildId}:${job.userId}:${job.roleId}`;
+      if (listedSales.has(saleId) || granting.has(roleKey) || grantMemory.grantedFor(job.guildId, job.userId, job.roleId, saleId)) {
+        console.warn(`dropped the queued role removal for held sale ${saleId}: the sale or another sale for the same role is being handled again`);
+        removalQueue.done(saleId);
+      }
+    }
+  }
+
+  async function retryRemovals() {
+    for (const [saleId, job] of removalQueue.due()) {
+      if (stopping) return;
+      await takeBackRole(saleId, job);
     }
   }
 
@@ -334,7 +390,19 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
 
   async function revokeOne(r) {
     const guild = await fetchGuild(r.guild_id);
-    if (!guild) return finishRevocation(r.sale_id, "The bot is not in the server anymore.");
+    if (!guild) {
+      const since = removalQueue.orphanedSince(r.sale_id);
+      if (Date.now() - since < ORPHAN_GIVE_UP_MS) {
+        return finishRevocation(r.sale_id, "The bot is not in the server anymore.");
+      }
+      console.warn(
+        `gave up removing the role for sale ${r.sale_id}: the bot has not been in server ${r.guild_id} for 7 days. If the bot is added back, remove that role by hand.`
+      );
+      const finished = await finishRevocation(r.sale_id);
+      if (finished) removalQueue.adopted(r.sale_id);
+      return finished;
+    }
+    removalQueue.adopted(r.sale_id);
 
     const role = await fetchRole(guild, r.role_id);
     if (!role) return finishRevocation(r.sale_id);
@@ -398,7 +466,9 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
         await reportNotice(notice.id, failed);
         return;
       }
-      noticeLog.markSent(notice.id);
+      if (!noticeLog.markSent(notice.id)) {
+        console.error(`notice ${notice.id} was sent but could not be recorded; it may be sent again after a restart`);
+      }
     }
 
     if (await reportNotice(notice.id)) {
@@ -412,6 +482,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
   async function deliverNotices(notices) {
     if (!Array.isArray(notices)) return;
     for (const notice of notices.slice(0, NOTICES_PER_POLL)) {
+      if (stopping) return;
       if (!notice || typeof notice.id !== "string" || typeof notice.discord_user_id !== "string") continue;
       if (isDeferred(noticeRetry, notice.id)) continue;
       try {
@@ -450,6 +521,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
       return;
     }
     backoffUntil = 0;
+    lastPollAt = Date.now();
 
     await announceCheckouts(data.checkouts);
 
@@ -462,7 +534,20 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
       return;
     }
 
+    const granting = new Set(
+      data.deliveries
+        .filter((d) => d.grant_role_id)
+        .map((d) => `${d.guild_id}:${d.discord_user_id}:${d.grant_role_id}`)
+    );
+    const seen = new Set([
+      ...data.deliveries.map((d) => d.sale_id),
+      ...(Array.isArray(data.revocations) ? data.revocations.map((r) => r.sale_id) : []),
+    ]);
+
+    dropStaleRemovals(seen, granting);
+
     for (const d of data.deliveries) {
+      if (stopping) return;
       if (isDeferred(deliveryRetry, d.sale_id)) continue;
       try {
         await deliverOne(d);
@@ -473,13 +558,8 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
       }
     }
 
-    const granting = new Set(
-      data.deliveries
-        .filter((d) => d.grant_role_id)
-        .map((d) => `${d.guild_id}:${d.discord_user_id}:${d.grant_role_id}`)
-    );
-
     for (const r of Array.isArray(data.revocations) ? data.revocations : []) {
+      if (stopping) return;
       if (granting.has(`${r.guild_id}:${r.discord_user_id}:${r.role_id}`)) continue;
       if (isDeferred(revocationRetry, r.sale_id)) continue;
       try {
@@ -490,10 +570,9 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
       }
     }
 
-    const seen = new Set([
-      ...data.deliveries.map((d) => d.sale_id),
-      ...(Array.isArray(data.revocations) ? data.revocations.map((r) => r.sale_id) : []),
-    ]);
+    await retryRemovals();
+    if (stopping) return;
+
     for (const map of [deliveryRetry, revocationRetry]) {
       for (const saleId of map.keys()) if (!seen.has(saleId)) map.delete(saleId);
     }
@@ -527,19 +606,35 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog }) {
     }
   }
 
-  async function deliverPending() {
-    if (ticking || Date.now() < backoffUntil) return;
-    ticking = true;
-    try {
-      await tick();
-    } catch (error) {
-      console.error("delivery loop error:", describeError(error));
-    } finally {
-      ticking = false;
-    }
+  function deliverPending() {
+    if (stopping || ticking || Date.now() < backoffUntil) return ticking ?? Promise.resolve();
+    ticking = (async () => {
+      try {
+        await tick();
+      } catch (error) {
+        console.error("delivery loop error:", describeError(error));
+      } finally {
+        ticking = null;
+      }
+    })();
+    return ticking;
   }
 
-  return { deliverPending, tick, releaseRetries, pendingInteractions, rememberCheckout };
+  return {
+    deliverPending,
+    tick,
+    releaseRetries,
+    pendingInteractions,
+    rememberCheckout,
+    removalQueue,
+    stop() {
+      stopping = true;
+      return ticking ?? Promise.resolve();
+    },
+    status() {
+      return { lastPollAt };
+    },
+  };
 }
 
 function checkoutPanel({ status, product }) {

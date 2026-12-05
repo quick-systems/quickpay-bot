@@ -1,6 +1,6 @@
 "use strict";
 
-require("dotenv/config");
+const path = require("node:path");
 
 const {
   Client,
@@ -16,7 +16,11 @@ const {
   PermissionFlagsBits,
 } = require("discord.js");
 
-const { api, BASE } = require("./api");
+const { ConfigError, ROOT, loadConfig, misplacedState } = require("./config");
+const { LockError, acquireLock } = require("./lock");
+const { createLifecycle } = require("./lifecycle");
+const { startHealthServer } = require("./health");
+const { createRemovalQueue } = require("./removals");
 const { divider, ephemeral, errorPanel, linkSection, message, panel, row } = require("./ui");
 const { channelOverwriteBits, describeError } = require("./safety");
 const { createGrantMemory } = require("./grants");
@@ -24,20 +28,9 @@ const { createNoticeLog } = require("./notices");
 const { RETRY_MIN_MS, botMember, createDeliveryLoop } = require("./delivery");
 const { buildShop, buyOptionDescription, purchasesBody, buyerLegalNotice } = require("./format");
 
-const TOKEN = process.env.DISCORD_TOKEN;
-const DASH_URL = BASE + "/dash";
-
+const POLL_MS = 15_000;
 const ROLE_SYNC_DEBOUNCE_MS = 5_000;
 const ROLE_SYNC_STAGGER_MS = 1_000;
-
-if (!TOKEN) {
-  console.error("Set DISCORD_TOKEN in .env");
-  process.exit(1);
-}
-
-process.on("unhandledRejection", (reason) => {
-  console.error("unhandled rejection:", describeError(reason));
-});
 
 const commands = [
   new SlashCommandBuilder()
@@ -55,37 +48,32 @@ const commands = [
   new SlashCommandBuilder().setName("dashboard").setDescription("Get your quickpay dashboard link"),
 ].map((c) => c.toJSON());
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds], allowedMentions: { parse: [] } });
+let client = null;
+let api = null;
+let DASH_URL = null;
+let releaseRetries = () => {};
+let rememberCheckout = () => {};
+let track = (promise) => promise;
+let shuttingDown = () => false;
 
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function registerCommands(appId) {
-  const rest = new REST({ version: "10" }).setToken(TOKEN);
-  await rest.put(Routes.applicationCommands(appId), { body: commands });
-}
-
-client.once(Events.ClientReady, async (c) => {
-  console.log(`Logged in as ${c.user.tag} (application ${c.application.id})`);
-  console.log(`Set DISCORD_BOT_CLIENT_ID=${c.application.id} in quickpay so invites add THIS bot.`);
-  try {
-    await registerCommands(c.application.id);
-    console.log(`Registered ${commands.length} slash command(s).`);
-  } catch (error) {
-    console.error("Command registration failed:", describeError(error));
-  }
-  c.user.setActivity("your server shop");
-
-  deliverPending();
-  setInterval(deliverPending, 15000);
-
-  syncAllRoles();
-});
-
-const grantMemory = createGrantMemory();
-const noticeLog = createNoticeLog();
-const { deliverPending, releaseRetries, rememberCheckout } = createDeliveryLoop({ client, api, grantMemory, noticeLog });
 const roleFingerprints = new Map();
 const lastRelease = new Map();
+const roleSyncTimers = new Map();
+
+const wait = (ms) =>
+  new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+  });
+
+function discordClient() {
+  return new Client({ intents: [GatewayIntentBits.Guilds], allowedMentions: { parse: [] } });
+}
+
+async function registerCommands(token, appId) {
+  const rest = new REST({ version: "10" }).setToken(token);
+  await rest.put(Routes.applicationCommands(appId), { body: commands });
+}
 
 function roleSnapshot(role) {
   return {
@@ -146,22 +134,22 @@ async function syncRoles(guild) {
   }
 }
 
-const roleSyncTimers = new Map();
-
 function queueRoleSync(guildId) {
+  if (shuttingDown()) return;
   clearTimeout(roleSyncTimers.get(guildId));
   roleSyncTimers.set(
     guildId,
     setTimeout(() => {
       roleSyncTimers.delete(guildId);
       const guild = client.guilds.cache.get(guildId);
-      if (guild) syncRoles(guild);
+      if (guild && !shuttingDown()) track(syncRoles(guild));
     }, ROLE_SYNC_DEBOUNCE_MS)
   );
 }
 
 async function syncAllRoles() {
   for (const guild of client.guilds.cache.values()) {
+    if (shuttingDown()) return;
     await syncRoles(guild);
     await wait(ROLE_SYNC_STAGGER_MS);
   }
@@ -175,30 +163,38 @@ async function syncGuild(guildId, fields, label) {
   if (res.error) console.error(`${label} sync failed:`, res.message);
 }
 
-client.on(Events.GuildCreate, async (guild) => {
-  await syncGuild(guild.id, { name: guild.name, added: true }, "guild add");
-  await syncRoles(guild);
-});
+function wireGuildEvents() {
+  client.on(Events.GuildCreate, (guild) =>
+    track(
+      (async () => {
+        await syncGuild(guild.id, { name: guild.name, added: true }, "guild add");
+        await syncRoles(guild);
+      })()
+    )
+  );
 
-client.on(Events.GuildDelete, (guild) => {
-  clearTimeout(roleSyncTimers.get(guild.id));
-  roleSyncTimers.delete(guild.id);
-  roleFingerprints.delete(guild.id);
-  lastRelease.delete(guild.id);
-  syncGuild(guild.id, { added: false }, "guild remove");
-});
+  client.on(Events.GuildDelete, (guild) => {
+    clearTimeout(roleSyncTimers.get(guild.id));
+    roleSyncTimers.delete(guild.id);
+    roleFingerprints.delete(guild.id);
+    lastRelease.delete(guild.id);
+    track(syncGuild(guild.id, { added: false }, "guild remove"));
+  });
 
-client.on(Events.GuildRoleCreate, (role) => queueRoleSync(role.guild.id));
-client.on(Events.GuildRoleUpdate, (_old, role) => queueRoleSync(role.guild.id));
-client.on(Events.GuildRoleDelete, (role) => queueRoleSync(role.guild.id));
-client.on(Events.ChannelCreate, (channel) => channel.guild && queueRoleSync(channel.guild.id));
-client.on(Events.ChannelUpdate, (_old, channel) => channel.guild && queueRoleSync(channel.guild.id));
-client.on(Events.ChannelDelete, (channel) => channel.guild && queueRoleSync(channel.guild.id));
-client.on(Events.GuildMemberUpdate, (_old, member) => {
-  if (member.id === client.user?.id) queueRoleSync(member.guild.id);
-});
+  client.on(Events.GuildRoleCreate, (role) => queueRoleSync(role.guild.id));
+  client.on(Events.GuildRoleUpdate, (_old, role) => queueRoleSync(role.guild.id));
+  client.on(Events.GuildRoleDelete, (role) => queueRoleSync(role.guild.id));
+  client.on(Events.ChannelCreate, (channel) => channel.guild && queueRoleSync(channel.guild.id));
+  client.on(Events.ChannelUpdate, (_old, channel) => channel.guild && queueRoleSync(channel.guild.id));
+  client.on(Events.ChannelDelete, (channel) => channel.guild && queueRoleSync(channel.guild.id));
+  client.on(Events.GuildMemberUpdate, (_old, member) => {
+    if (member.id === client.user?.id) queueRoleSync(member.guild.id);
+  });
 
-client.on(Events.InteractionCreate, async (interaction) => {
+  client.on(Events.InteractionCreate, (interaction) => track(handleInteraction(interaction)));
+}
+
+async function handleInteraction(interaction) {
   try {
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === "help") return await help(interaction);
@@ -218,7 +214,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         : interaction.reply({ ...payload, flags: payload.flags | MessageFlags.Ephemeral });
     respond.catch(() => {});
   }
-});
+}
 
 async function help(interaction) {
   await interaction.reply(
@@ -407,4 +403,169 @@ async function purchases(interaction) {
   );
 }
 
-client.login(TOKEN);
+function wireGateway(lifecycle, health) {
+  client.on(Events.ShardReady, (id) => {
+    health.ready = true;
+    console.log(`gateway shard ${id} ready`);
+  });
+  client.on(Events.ShardResume, (id, replayed) => {
+    health.ready = true;
+    console.log(`gateway shard ${id} resumed (${replayed} events replayed)`);
+  });
+  client.on(Events.ShardDisconnect, (event, id) => {
+    health.ready = false;
+    console.warn(`gateway shard ${id} disconnected (close code ${event?.code ?? "unknown"})`);
+  });
+  client.on(Events.ShardReconnecting, (id) => {
+    health.ready = false;
+    console.warn(`gateway shard ${id} reconnecting`);
+  });
+  client.on(Events.ShardError, (error, id) => {
+    console.error(`gateway shard ${id} error:`, describeError(error));
+  });
+  client.on(Events.Error, (error) => console.error("discord client error:", describeError(error)));
+  client.on(Events.Warn, (warning) => console.warn("discord client warning:", String(warning).slice(0, 300)));
+  client.on(Events.Invalidated, () => {
+    health.ready = false;
+    console.error("the Discord session was invalidated and cannot be resumed");
+    lifecycle.shutdown(1, "Discord session invalidated");
+  });
+}
+
+function fail(message, exit) {
+  console.error(`quickpay-bot cannot start: ${message}`);
+  exit(1);
+  return null;
+}
+
+async function start({
+  env = process.env,
+  proc = process,
+  exit = (code) => process.exit(code),
+  createClient = discordClient,
+  register = registerCommands,
+  apiOverride = null,
+} = {}) {
+  let config;
+  try {
+    config = loadConfig(env);
+  } catch (error) {
+    if (error instanceof ConfigError) return fail(error.message, exit);
+    throw error;
+  }
+
+  const misplaced = misplacedState(config, env);
+  if (misplaced.length) return fail(misplaced.join(" "), exit);
+
+  const lifecycle = createLifecycle({ timeoutMs: config.shutdownTimeoutMs, exit });
+  lifecycle.installSignalHandlers(proc);
+
+  let lock;
+  try {
+    lock = acquireLock(config.lockFile, {
+      onLost: (reason) => {
+        console.error(`lost the single instance lock: ${reason}`);
+        lifecycle.shutdown(1, "lock lost");
+      },
+    });
+  } catch (error) {
+    if (error instanceof LockError) return fail(error.message, exit);
+    throw error;
+  }
+  proc.on("exit", () => lock.release());
+  console.log(`data directory ${config.dataDir}, lock held by pid ${lock.info.pid} on ${lock.info.hostname}`);
+
+  track = lifecycle.track;
+  shuttingDown = () => lifecycle.stopping;
+
+  const quickpay = apiOverride
+    ? { api: apiOverride, BASE: config.apiUrl }
+    : require("./api").createApi({ baseUrl: config.apiUrl, secret: config.secret });
+  api = quickpay.api;
+  DASH_URL = quickpay.BASE + "/dash";
+
+  const grantMemory = createGrantMemory(config.grantFile);
+  const noticeLog = createNoticeLog(config.noticeFile);
+  const removalQueue = createRemovalQueue(config.removalFile);
+
+  client = createClient();
+  const loop = createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue });
+  releaseRetries = loop.releaseRetries;
+  rememberCheckout = loop.rememberCheckout;
+
+  const health = { ready: false };
+  let pollTimer = null;
+  let healthServer = null;
+
+  wireGuildEvents();
+  wireGateway(lifecycle, health);
+
+  client.once(Events.ClientReady, (c) =>
+    track(
+      (async () => {
+        health.ready = true;
+        console.log(`Logged in as ${c.user.tag} (application ${c.application.id})`);
+        console.log(`Set DISCORD_BOT_CLIENT_ID=${c.application.id} in quickpay so invites add THIS bot.`);
+        try {
+          await register(config.token, c.application.id);
+          console.log(`Registered ${commands.length} slash command(s).`);
+        } catch (error) {
+          console.error("Command registration failed:", describeError(error));
+        }
+        if (lifecycle.stopping) return;
+        c.user.setActivity("your server shop");
+
+        track(loop.deliverPending());
+        pollTimer = setInterval(() => track(loop.deliverPending()), POLL_MS);
+
+        await syncAllRoles();
+      })()
+    )
+  );
+
+  lifecycle.onStop("stop polling", () => {
+    clearInterval(pollTimer);
+    for (const timer of roleSyncTimers.values()) clearTimeout(timer);
+    roleSyncTimers.clear();
+    return track(loop.stop());
+  });
+  lifecycle.onFinal("flush state", () => {
+    noticeLog.flush();
+    removalQueue.flush();
+  });
+  lifecycle.onFinal("close Discord connection", () => client.destroy());
+  lifecycle.onFinal("close health server", () => healthServer?.close());
+  lifecycle.onFinal("release lock", () => lock.release());
+
+  if (config.healthPort) {
+    try {
+      healthServer = await startHealthServer({
+        port: config.healthPort,
+        host: config.healthHost,
+        status: () => ({ ready: health.ready, lastPollAt: loop.status().lastPollAt, stopping: lifecycle.stopping }),
+      });
+      console.log(`health check listening on ${config.healthHost}:${healthServer.port}/health`);
+    } catch (error) {
+      console.error(`could not start the health check on port ${config.healthPort}:`, error?.message || error);
+      lifecycle.shutdown(1, "health server failed");
+      return null;
+    }
+  }
+
+  client.login(config.token).catch((error) => {
+    console.error("Discord login failed:", describeError(error));
+    lifecycle.shutdown(1, "Discord login failed");
+  });
+
+  return { config, lifecycle, lock, loop, health };
+}
+
+module.exports = { start, commands };
+
+if (require.main === module) {
+  require("dotenv").config({ path: path.join(ROOT, ".env") });
+  start().catch((error) => {
+    console.error("quickpay-bot crashed while starting:", describeError(error));
+    process.exit(1);
+  });
+}

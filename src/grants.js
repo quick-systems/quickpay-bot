@@ -1,7 +1,9 @@
 "use strict";
 
 const fs = require("node:fs");
-const path = require("node:path");
+
+const { statePaths } = require("./config");
+const { writeFileDurable } = require("./storage");
 
 const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -29,7 +31,7 @@ function readEntries(file, marker) {
   return { entries: {}, problem: `grant state at ${file} could not be parsed` };
 }
 
-function createGrantMemory(file = process.env.BOT_STATE_FILE || path.join(process.cwd(), "data", "grants.json")) {
+function createGrantMemory(file = statePaths().grantFile) {
   const marker = `${file}.used`;
   const { entries, problem } = readEntries(file, marker);
   if (problem) {
@@ -42,7 +44,7 @@ function createGrantMemory(file = process.env.BOT_STATE_FILE || path.join(proces
   function mark() {
     if (marked) return;
     try {
-      fs.writeFileSync(marker, "");
+      writeFileDurable(marker, "");
       marked = true;
     } catch (error) {
       console.error("could not save grant state marker:", error?.message || error);
@@ -61,10 +63,7 @@ function createGrantMemory(file = process.env.BOT_STATE_FILE || path.join(proces
   function save() {
     if (problem) return false;
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const temp = `${file}.tmp`;
-      fs.writeFileSync(temp, JSON.stringify(entries));
-      fs.renameSync(temp, file);
+      writeFileDurable(file, JSON.stringify(entries));
       mark();
       return true;
     } catch (error) {

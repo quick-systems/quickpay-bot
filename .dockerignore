@@ -1,0 +1,13 @@
+.git
+.gitignore
+.env
+.env.*
+node_modules
+data
+img
+test
+*.md
+*.log
+.DS_Store
+Dockerfile
+.dockerignore

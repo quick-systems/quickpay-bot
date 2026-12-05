@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://discord.js.org"><img alt="discord.js 14.27" src="https://img.shields.io/badge/discord.js-14.27-5865f2?logo=discord&logoColor=white"></a>
-  <a href="https://nodejs.org"><img alt="Node 18+" src="https://img.shields.io/badge/Node-18%2B-339933?logo=node.js&logoColor=white"></a>
+  <a href="https://nodejs.org"><img alt="Node 20+" src="https://img.shields.io/badge/Node-20%2B-339933?logo=node.js&logoColor=white"></a>
   <a href="https://discord.com/developers/docs/components/reference"><img alt="Components V2" src="https://img.shields.io/badge/Components-V2-b66dff"></a>
 </p>
 
@@ -172,6 +172,14 @@ no longer listed, so its role stays until the dispute closes. A won
 dispute lists the sale again and it is delivered then; a lost one comes back as
 a revocation.
 
+The backend stops listing a held sale, so the bot keeps its own queue of these
+removals in `data/removals.json`. If Discord fails (a 5xx, a timeout, missing
+permissions), the removal is retried on later polls with a growing delay (1
+minute, doubling up to 1 hour), also after a restart. It is dropped, with a log
+line, when the bot is no longer in the server, the role was deleted, the buyer
+left, the sale is listed for delivery again (a won dispute), another sale for
+the same buyer and role is being delivered, or after 30 days of failures.
+
 ## Role removal
 
 Timed roles and refunded purchases come back from the same poll as
@@ -179,7 +187,10 @@ revocations. For each one the bot removes the role if the buyer is still in the
 server and still has it, then tells the backend. A buyer who left or a role
 that was deleted counts as done. If Discord refuses (role order or missing
 Manage Roles), the reason is reported and the backend tries again an hour
-later. The buyer gets a short DM saying their access ended, that the purchase
+later. If the bot is no longer in the server, the same happens for 7 days
+(tracked in `data/removals.json`); after that the bot logs that it gave up and
+tells the backend the removal is finished, so it stops coming back. If the bot
+is added back later, remove that role by hand. The buyer gets a short DM saying their access ended, that the purchase
 was refunded, or that the payment was reversed after a dispute.
 
 For a revocation the backend marks as delivered the bot always removes the
@@ -198,49 +209,334 @@ plain text (markdown escaped, no mentions) and then acknowledges it at
 `/api/bot/notices/complete`. If the DM fails the backend is told and retries
 later with a growing delay. A notice that was sent but not acknowledged is
 written to `data/notices.json`, so after a restart it is only acknowledged,
-never sent twice.
+never sent twice. If that file is damaged, it is moved aside to
+`notices.json.corrupt-<time>`, every sent record that can still be read from it
+is kept, and a warning is logged.
 
 `/purchases` shows a disputed order as disputed and hides its code until the
 dispute closes, and an order reversed after a lost dispute without code or
 role details.
 
-## Running locally
+## What the host provider must give you
+
+- **A long running process**, not serverless. The bot keeps a gateway
+  connection open and polls quickpay every 15 seconds, so Vercel or Lambda
+  style hosting does not work. A VPS, a systemd unit, Docker, Railway or Fly.io
+  with a volume all work.
+- **Node 20 or 22**, or the ability to run a Docker image.
+- **A persistent disk** for the data directory (default `data/`, in Docker
+  `/app/data`). It must survive restarts, redeploys and image rebuilds. Losing it
+  means the bot can no longer tell its own role grants from roles a buyer
+  already had.
+- **Exactly one instance.** No replicas, no autoscaling, no rolling or
+  blue/green deployments that start the new version before the old one is
+  stopped. A second process on the same data directory refuses to start (see
+  [Single instance lock](#single-instance-lock)); a second process on a
+  different disk is not detected and would send duplicate DMs.
+- **Outbound HTTPS** to `discord.com`, `gateway.discord.gg` and your quickpay
+  URL. No inbound port is needed, unless you turn on the health check.
+
+## Discord setup
+
+1. In the [Developer Portal](https://discord.com/developers/applications)
+   create an application, open **Bot**, press **Reset Token** and keep the
+   token for `DISCORD_TOKEN`.
+2. No privileged intents. The bot only uses the `Guilds` gateway intent; leave
+   Presence, Server Members and Message Content off.
+3. Put the application id in quickpay as `DISCORD_BOT_CLIENT_ID`. The bot
+   prints it on every start. Sellers add the bot from the quickpay dashboard,
+   which asks for the `bot` scope (slash commands come with it) and one
+   permission: **Manage Roles** (`268435456`).
+4. In each server, **the bot's role must sit ABOVE every role it sells** in
+   Server Settings, Roles. Discord refuses to grant or remove a role at or above
+   the bot's highest role. Drag the bot's role up after inviting it.
+
+The bot needs nothing else: buyers talk to it through slash commands and it
+answers with ephemeral replies and DMs, which need no channel permissions.
+
+## Install and run with Node
 
 ```bash
-npm install
-cp .env.example .env   # then fill it in
-npm start
+git clone https://github.com/quick-systems/quickpay-bot.git
+cd quickpay-bot
+npm ci --omit=dev
+cp .env.example .env    # fill in the three required values
+npm start               # or: node src/index.js
 ```
 
-| Variable | |
-|---|---|
-| `DISCORD_TOKEN` | Bot token from the Discord Developer Portal. |
-| `BOT_SECRET` | Must match `BOT_SECRET` in the quickpay app, or every call is a 401. |
-| `QUICKPAY_API_URL` | Base URL of the quickpay app. Defaults to production. |
+`.env` is read from the repo root (next to `package.json`), whatever the
+current directory is. Variables already set in the environment win over `.env`.
 
-Slash commands register globally on startup. The first registration takes a few
-minutes to propagate.
+On a VPS, run it under systemd so it restarts on failure:
+
+```ini
+# /etc/systemd/system/quickpay-bot.service
+[Unit]
+Description=quickpay-bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=quickpay
+WorkingDirectory=/opt/quickpay-bot
+ExecStart=/usr/bin/node src/index.js
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Environment=SHUTDOWN_TIMEOUT_MS=25000
+
+[Install]
+WantedBy=multi-user.target
+```
 
 ```bash
-npm test   # role safety, formatting and the delivery loop, no Discord connection needed
+sudo systemctl daemon-reload
+sudo systemctl enable --now quickpay-bot
+journalctl -u quickpay-bot -f
 ```
 
-## Deploying an update
+## Run with Docker
 
-The full, ordered procedure is `quickpay/DEPLOYMENT_CHECKLIST.md` (steps K3 to
-K6). In short:
+The image is `node:22-alpine`, runs as the unprivileged `node` user (uid 1000),
+installs production dependencies only and contains no secrets. State lives in
+the `/app/data` volume.
+
+```bash
+docker build -t quickpay-bot .
+
+docker volume create quickpay-bot-data
+
+docker run -d --name quickpay-bot \
+  --restart unless-stopped \
+  --env-file .env \
+  -e HEALTH_PORT=8080 \
+  -e SHUTDOWN_TIMEOUT_MS=25000 \
+  --stop-timeout 30 \
+  -v quickpay-bot-data:/app/data \
+  quickpay-bot
+
+docker logs -f quickpay-bot
+```
+
+`--env-file` takes plain `KEY=value` lines, so do not put quotes around values
+in `.env`. If you bind mount a host directory instead of a named volume, make
+it writable for uid 1000 first: `sudo chown -R 1000:1000 /srv/quickpay-bot-data`.
+
+Docker Compose equivalent:
+
+```yaml
+services:
+  quickpay-bot:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HEALTH_PORT: "8080"
+      SHUTDOWN_TIMEOUT_MS: "25000"
+    stop_grace_period: 30s
+    volumes:
+      - quickpay-bot-data:/app/data
+    deploy:
+      replicas: 1
+volumes:
+  quickpay-bot-data:
+```
+
+## Environment variables
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `DISCORD_TOKEN` | yes | | Bot token from the Developer Portal. |
+| `BOT_SECRET` | yes | | Shared secret; must match `BOT_SECRET` in the quickpay app, or every call is a 401. |
+| `QUICKPAY_API_URL` | yes | | Base URL of the quickpay app. Must be `https://`; `http://` is only accepted for `localhost`, `127.0.0.1` and `[::1]`. |
+| `DATA_DIR` | no | `data` | Directory for all state and the lock. Relative paths are resolved from the repo root, not the current directory. |
+| `BOT_STATE_FILE` | no | `grants.json` | Grant state. Relative paths are resolved inside `DATA_DIR`. |
+| `BOT_NOTICE_FILE` | no | `notices.json` | Sent notice log. Relative paths are resolved inside `DATA_DIR`. |
+| `HEALTH_PORT` | no | off | Turns on the HTTP health check on this port. |
+| `HEALTH_HOST` | no | `0.0.0.0` | Address the health check listens on. |
+| `SHUTDOWN_TIMEOUT_MS` | no | `7000` | How long a shutdown waits for work in progress (1000 to 600000). Keep it a few seconds below the host's stop timeout. |
+
+A missing required variable, an invalid URL or an invalid number stops the bot
+at startup with exit code 1 and a message that names the variable, never its
+value. `data/removals.json` and `data/bot.lock` always live in `DATA_DIR`.
+
+If you set `BOT_STATE_FILE` or `BOT_NOTICE_FILE` to a relative path in an older
+version, it was resolved from the current directory. The bot now refuses to
+start when it finds state at that old location but not at the new one, and
+tells you where to move it.
+
+## Persistent data
+
+| File | What | If lost |
+|---|---|---|
+| `grants.json` (+ `grants.json.used`) | Which roles the bot added for which sale, kept until quickpay confirms the sale or the removal. | Refunds of sales granted but not yet confirmed can leave the role in place. Role deliveries and removals pause until you restore it or deliberately start empty (see Delivery loop). |
+| `notices.json` | Account notices that were DMed but not yet acknowledged. | Such a notice may be DMed twice. |
+| `removals.json` | Queued dispute role removals and servers the bot left. | A failed dispute removal is not retried. |
+| `bot.lock` | Single instance lock. | Nothing; it is recreated. Do not copy it into backups. |
+
+Every state write goes to a temp file, is flushed to disk with fsync, renamed
+over the old file, and the directory is flushed too, so a crash or power loss
+leaves either the old or the new version, never half a file. A damaged
+`notices.json` or `removals.json` is moved aside to
+`<name>.corrupt-<time>` with a warning; a damaged `grants.json` is left in place
+and pauses role work, as described above.
+
+## Single instance lock
+
+On start the bot creates `DATA_DIR/bot.lock` with an exclusive create, holding
+its pid, host name and start time, and refreshes its timestamp every 30
+seconds. A second start on the same data directory exits with code 1:
+
+```
+quickpay-bot cannot start: Another quickpay-bot instance holds /app/data/bot.lock (pid 7 on host 3f2a..., started ...). Only one instance may run per data directory. ...
+```
+
+The lock is removed on a clean stop. After a crash it is taken over
+automatically when its pid is no longer running on the same host, or, from any
+host or container, once its timestamp is more than 2 minutes old. So after a
+hard kill of a container, a new container may exit a few times (and be
+restarted by the restart policy) for up to 2 minutes before it starts. If the
+bot ever notices its lock was deleted or taken by another process, it shuts
+itself down with exit code 1.
+
+Rolling deployments, blue/green deployments and more than one replica are
+**not supported**. Always stop the old process before starting the new one.
+
+## Check that it works
+
+A healthy start logs, in this order:
+
+```
+data directory /app/data, lock held by pid 7 on host 3f2a...
+health check listening on 0.0.0.0:8080/health
+gateway shard 0 ready
+Logged in as quickpay#1234 (application 123...)
+Set DISCORD_BOT_CLIENT_ID=123... in quickpay so invites add THIS bot.
+Registered 4 slash command(s).
+```
+
+Then:
+
+- `/help` in a server answers right away.
+- `could not fetch deliveries: ...` repeating in the log means quickpay is
+  unreachable or `BOT_SECRET` is wrong (`Request failed (401)`).
+- With `HEALTH_PORT` set, `curl -s localhost:8080/health` returns `200` and
+  `{"status":"ok","gateway_ready":true,"last_poll_at":"...","last_poll_age_seconds":3}`
+  when the gateway is connected and the last successful quickpay poll is less
+  than 5 minutes old, and `503` otherwise (`starting`, `degraded` or
+  `stopping`). Only `GET /health` exists. The Docker image's `HEALTHCHECK`
+  uses it when `HEALTH_PORT` is set
+  (`docker inspect --format '{{.State.Health.Status}}' quickpay-bot`) and
+  always reports healthy when it is not.
+
+Gateway drops are normal: discord.js reconnects by itself, and the bot logs
+`gateway shard 0 disconnected`, `reconnecting` and `resumed`. Only an
+invalidated session, a failed login or an uncaught exception stops the
+process, with exit code 1, so the host restarts it. Calls to quickpay time out
+after 10 seconds; reads are retried twice with a short backoff, writes only
+when quickpay surely did not process them (connection refused, 429, 503). Logs carry sale, guild and notice
+ids, never tokens, the secret, request headers or buyer names.
+
+## Stop, restart and update
+
+`SIGTERM` or `SIGINT` (Ctrl+C) stops polling, waits up to
+`SHUTDOWN_TIMEOUT_MS` for the delivery in progress, flushes state, closes the
+Discord connection, removes the lock and exits 0.
+
+- Restart: `docker restart -t 30 quickpay-bot`, `sudo systemctl restart quickpay-bot`,
+  or Ctrl+C and `npm start`.
+- Update without losing data, always stop first, then start:
+
+  ```bash
+  # Node
+  git pull
+  npm ci --omit=dev
+  sudo systemctl restart quickpay-bot
+
+  # Docker
+  git pull
+  docker build -t quickpay-bot .
+  docker stop -t 30 quickpay-bot && docker rm quickpay-bot
+  docker run -d --name quickpay-bot ... -v quickpay-bot-data:/app/data quickpay-bot   # same flags as before
+  ```
+
+  Never point a new instance at the data directory while the old one runs, and
+  never start the new version on a fresh, empty disk.
+
+## Backup and restore
+
+The data directory is small. Back it up at least daily and before every update.
+
+```bash
+# Node: stop for a fully consistent copy, or copy while running (each file is always complete)
+tar czf quickpay-bot-data-$(date +%F).tgz --exclude=bot.lock -C /opt/quickpay-bot data
+
+# Docker volume
+docker run --rm -v quickpay-bot-data:/data:ro -v "$PWD":/backup alpine \
+  tar czf /backup/quickpay-bot-data-$(date +%F).tgz --exclude=bot.lock -C /data .
+```
+
+Restore, always with the bot stopped:
+
+```bash
+# Node
+sudo systemctl stop quickpay-bot
+tar xzf quickpay-bot-data-2026-12-05.tgz -C /opt/quickpay-bot
+sudo systemctl start quickpay-bot
+
+# Docker volume
+docker stop -t 30 quickpay-bot
+docker run --rm -v quickpay-bot-data:/data -v "$PWD":/backup alpine \
+  sh -c 'tar xzf /backup/quickpay-bot-data-2026-12-05.tgz -C /data && chown -R 1000:1000 /data'
+docker start quickpay-bot
+```
+
+An older backup only knows the grants it had then; restore the newest one.
+
+## Test purchase and refund (Stripe test mode)
+
+Do this on a quickpay deployment that runs with Stripe **test** keys (staging,
+or `npm run dev` of quickpay with `QUICKPAY_API_URL=http://localhost:3000`),
+never against production, and with a test server you own.
+
+1. Start the bot against that quickpay, invite it to the test server from the
+   dashboard and drag its role above the role you will sell.
+2. In the dashboard, connect a Stripe account in test mode for the server and
+   create a product that grants a test role, with a delivery message or code.
+3. As a normal member, run `/buy`, pick the product, open **Pay now** and pay
+   with card `4242 4242 4242 4242`, any future expiry, any CVC.
+4. Within about 15 seconds: the member gets the role, a DM with the details,
+   the ephemeral reply turns into "Payment complete", and `/purchases` lists
+   the order.
+5. Refund the payment in the Stripe Dashboard (test mode, on the seller's
+   connected account). Within a poll or two the role is removed and the member
+   gets a DM that the purchase was refunded.
+6. Optional dispute check: buy again with `4000 0000 0000 0259`, which Stripe
+   turns into a dispute. The bot does not deliver a held sale and takes back a
+   role it already added; the log shows `is held and was not delivered`.
+7. Optional shutdown check: `docker stop -t 30 quickpay-bot` (or Ctrl+C) logs
+   `shutting down (SIGTERM)` and `stopped, exit code 0`, and `bot.lock` is gone.
+
+## Tests
+
+```bash
+npm test
+```
+
+Runs without Discord or quickpay: role safety, formatting, the delivery loop
+with fakes, durable state, the lock, config validation, the health check, and
+process tests that start two fake bots on one data directory and stop one with
+`SIGTERM`.
+
+## Deploying a quickpay update
+
+The order matters:
 
 1. Apply the quickpay migrations **before** any new code goes live. From the
    quickpay repo run `node scripts/migrate.mjs --status` (no migration may show
-   as `changed`), then `node scripts/migrate.mjs`. This release adds ten:
-   `20261124000000_guild_commerce`, `20261125000000_guild_payout_transfer`,
-   `20261125100000_rate_limits`, `20261126000000_disputes`,
-   `20261126010000_quickshop_hardening`,
-   `20261126020000_payout_events_and_notices`,
-   `20261126030000_account_deletion`,
-   `20261126050000_quickshop_order_disputes`,
-   `20261126060000_quickshop_invite_discord_id` and
-   `20261126070000_plugin_claim_token`.
+   as `changed`; it lists every pending one), then `node scripts/migrate.mjs`.
+   The bot itself never touches the database.
 2. Run `node scripts/refresh-subscription-status.mjs` in the quickpay repo, dry
    run first, then with `--commit`.
 3. Deploy the quickpay website.
@@ -249,20 +545,8 @@ K6). In short:
    holds every role delivery until the new bot has synced the server's roles,
    and only the new bot works through the revocation and notice queues.
 
-`DISCORD_TOKEN`, `BOT_SECRET` and `QUICKPAY_API_URL` stay the same. The new
-`BOT_STATE_FILE` (default `data/grants.json`) and `BOT_NOTICE_FILE` (default
-`data/notices.json`) are optional; keep them on persistent storage. Running the
-new bot against an old website breaks `/purchases`, role sync and failure
-reports, since those endpoints do not exist there yet.
-
-## Hosting
-
-A long running process: a VPS, Railway, Fly.io or a systemd unit. **Not
-serverless.** The delivery loop needs the process to stay up, so it cannot run
-on Vercel. Node 18 or newer.
-
-The bot only uses the `Guilds` intent and only needs the **Manage Roles**
-permission. No privileged intents.
+Running a new bot against an old website breaks `/purchases`, role sync and
+failure reports, since those endpoints do not exist there yet.
 
 ## The quick systems family
 
