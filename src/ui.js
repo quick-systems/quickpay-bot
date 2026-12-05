@@ -5,11 +5,14 @@ const {
   ButtonBuilder,
   ButtonStyle,
   ContainerBuilder,
+  MediaGalleryBuilder,
+  MediaGalleryItemBuilder,
   MessageFlags,
   SectionBuilder,
   SeparatorBuilder,
   SeparatorSpacingSize,
   TextDisplayBuilder,
+  ThumbnailBuilder,
 } = require("discord.js");
 
 const VIOLET = 0xb66dff;
@@ -34,12 +37,12 @@ function gap() {
 
 const MAX_BUTTON_URL = 512;
 
-function linkSection(body, { label, url }) {
+function linkSection(body, { label, url, emoji = null }) {
   if (url.length > MAX_BUTTON_URL) return text(`${body}\n\n**[${label}](${url})**`);
 
-  return new SectionBuilder()
-    .addTextDisplayComponents(text(body))
-    .setButtonAccessory(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(label).setURL(url));
+  const button = new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(label).setURL(url);
+  if (emoji) button.setEmoji(emoji);
+  return new SectionBuilder().addTextDisplayComponents(text(body)).setButtonAccessory(button);
 }
 
 function row(component) {
@@ -57,18 +60,36 @@ function panel(blocks, { color = VIOLET } = {}) {
     else if (component instanceof SeparatorBuilder) container.addSeparatorComponents(component);
     else if (component instanceof SectionBuilder) container.addSectionComponents(component);
     else if (component instanceof ActionRowBuilder) container.addActionRowComponents(component);
+    else if (component instanceof MediaGalleryBuilder) container.addMediaGalleryComponents(component);
     else throw new TypeError(`panel(): unsupported component ${component?.constructor?.name}`);
   }
 
   return container;
 }
 
+const NO_PINGS = Object.freeze({ parse: [] });
+
 function message(container) {
-  return { components: [container], flags: V2 };
+  return { components: [container], flags: V2, allowedMentions: NO_PINGS };
 }
 
 function ephemeral(container) {
-  return { components: [container], flags: V2 | MessageFlags.Ephemeral };
+  return { components: [container], flags: V2 | MessageFlags.Ephemeral, allowedMentions: NO_PINGS };
+}
+
+function fromRender(rendered, { menu = null } = {}) {
+  const blocks = [];
+  for (const block of rendered.blocks) {
+    if (block.type === "divider") blocks.push(divider());
+    else if (block.type === "gap") blocks.push(gap());
+    else if (block.type === "text") blocks.push(text(block.text));
+    else if (block.type === "banner") blocks.push(new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(block.url)));
+    else if (block.type === "section") {
+      blocks.push(new SectionBuilder().addTextDisplayComponents(text(block.text)).setThumbnailAccessory(new ThumbnailBuilder().setURL(block.thumbnail)));
+    } else if (block.type === "link") blocks.push(linkSection(block.text, { label: block.label, url: block.url, emoji: block.emoji }));
+    else if (block.type === "select" && menu) blocks.push(row(menu.setPlaceholder(block.placeholder)));
+  }
+  return panel(blocks, { color: rendered.color });
 }
 
 function errorPanel(body, title = "Something went wrong") {
@@ -90,4 +111,5 @@ module.exports = {
   message,
   ephemeral,
   errorPanel,
+  fromRender,
 };

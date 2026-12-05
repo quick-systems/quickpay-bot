@@ -24,7 +24,9 @@ const { LockError, acquireLock } = require("./lock");
 const { createLifecycle } = require("./lifecycle");
 const { startHealthServer } = require("./health");
 const { createRemovalQueue } = require("./removals");
-const { divider, ephemeral, errorPanel, linkSection, message, panel, row } = require("./ui");
+const { divider, ephemeral, errorPanel, fromRender, linkSection, message, panel } = require("./ui");
+const { renderBotMessage } = require("./theme");
+const { createThemeCache } = require("./theme-cache");
 const { channelOverwriteBits, describeError } = require("./safety");
 const { createGrantMemory } = require("./grants");
 const { createNoticeLog } = require("./notices");
@@ -53,6 +55,7 @@ const commands = [
 
 let client = null;
 let api = null;
+let themes = null;
 let DASH_URL = null;
 let releaseRetries = () => {};
 let rememberCheckout = () => {};
@@ -272,16 +275,19 @@ async function buy(interaction) {
   const code = (interaction.options.getString("code") || "").trim().toUpperCase().slice(0, 80);
 
   const data = await api(`/api/bot/products?guild_id=${encodeURIComponent(interaction.guildId)}`);
+  if (data && !data.error && "theme" in data) themes.remember(interaction.guildId, data.theme);
+  const theme = await themes.get(interaction.guildId);
+  const themed = (kind, values, options) => message(fromRender(renderBotMessage(kind, theme, values), options));
   if (data.error || !Array.isArray(data.products)) {
-    return interaction.editReply(message(errorPanel("Couldn't load products. Try again in a moment.")));
+    return interaction.editReply(themed("error", { body: "Couldn't load products. Try again in a moment." }));
   }
   if (!data.can_sell) {
     const reason =
       SELLER_STATUS[data.status] ?? "This server cannot take payments yet, so nothing can be sold here.";
-    return interaction.editReply(message(errorPanel(reason, "Shop not open yet")));
+    return interaction.editReply(themed("closed", { reason }));
   }
   if (!data.products.length) {
-    return interaction.editReply(message(errorPanel("This server has no products yet.", "Nothing on sale")));
+    return interaction.editReply(themed("empty"));
   }
 
   const shop = buildShop(data.products);
@@ -289,7 +295,6 @@ async function buy(interaction) {
   const menu = shop.selectable.length
     ? new StringSelectMenuBuilder()
         .setCustomId(`qp_buy:${code}`)
-        .setPlaceholder("Select a product")
         .addOptions(
           shop.selectable.map((p) =>
             new StringSelectMenuOptionBuilder()
@@ -306,17 +311,7 @@ async function buy(interaction) {
   ].filter(Boolean);
 
   await interaction.editReply(
-    message(
-      panel([
-        "## Shop",
-        divider(),
-        shop.listing,
-        notes.length ? notes.join("\n") : null,
-        divider(),
-        code && menu ? `Discount code **${code}** will be applied at checkout.` : null,
-        menu ? row(menu) : "Everything here is sold out right now. Check back later.",
-      ])
-    )
+    themed("shop", { listing: shop.listing, notes: notes.join("\n"), code, hasMenu: Boolean(menu) }, { menu })
   );
 }
 
@@ -336,32 +331,18 @@ async function handleBuySelect(interaction) {
     },
   });
 
+  const theme = await themes.get(interaction.guildId);
+  const themed = (kind, values) => message(fromRender(renderBotMessage(kind, theme, values)));
   if (data.error || !data.url) {
     const expected = [404, 409, 422, 429].includes(data.status);
     return interaction.editReply(
-      message(
-        expected
-          ? errorPanel(data.message || "Couldn't start checkout.", "Can't buy this right now")
-          : errorPanel("Couldn't start checkout. Try again in a moment.")
-      )
+      expected
+        ? themed("error", { title: "Can't buy this right now", body: data.message || "Couldn't start checkout." })
+        : themed("error", { body: "Couldn't start checkout. Try again in a moment." })
     );
   }
 
-  await interaction.editReply(
-    message(
-      panel([
-        "## Almost there",
-        divider(),
-        linkSection("Your payment link is ready. Finish it in your browser.", {
-          label: "Pay now",
-          url: data.url,
-        }),
-        divider(),
-        "-# Once payment succeeds your product is delivered automatically and you get a DM.",
-        buyerLegalNotice(data.legal),
-      ])
-    )
-  );
+  await interaction.editReply(themed("checkout", { url: data.url, legal: buyerLegalNotice(data.legal) }));
 
   rememberCheckout(interaction, typeof data.pay_link_id === "string" ? data.pay_link_id : null);
 }
@@ -374,35 +355,26 @@ async function purchases(interaction) {
 
   const query = `guild_id=${encodeURIComponent(interaction.guildId)}&user_id=${encodeURIComponent(interaction.user.id)}`;
   const data = await api(`/api/bot/purchases?${query}`);
+  const theme = await themes.get(interaction.guildId);
+  const themed = (kind, values) => message(fromRender(renderBotMessage(kind, theme, values)));
   if (data.error || !Array.isArray(data.purchases)) {
-    return interaction.editReply(message(errorPanel("Couldn't load your purchases. Try again in a moment.")));
+    return interaction.editReply(themed("error", { body: "Couldn't load your purchases. Try again in a moment." }));
   }
 
   if (!data.purchases.length) {
-    return interaction.editReply(
-      message(
-        panel([
-          "## Your purchases",
-          divider(),
-          "You have not bought anything here yet. Use /buy to see what is on sale.",
-        ])
-      )
-    );
+    return interaction.editReply(themed("purchases", {}));
   }
 
   const { body, shown } = purchasesBody(data.purchases);
 
   await interaction.editReply(
-    message(
-      panel([
-        "## Your purchases",
-        divider(),
-        body,
+    themed("purchases", {
+      body,
+      note:
         shown >= 15 || shown < data.purchases.length
           ? `-# Showing your latest ${shown} ${shown === 1 ? "purchase" : "purchases"} in this server.`
           : null,
-      ])
-    )
+    })
   );
 }
 
@@ -485,6 +457,7 @@ async function start({
     ? { api: apiOverride, BASE: config.apiUrl }
     : require("./api").createApi({ baseUrl: config.apiUrl, secret: config.secret });
   api = quickpay.api;
+  themes = createThemeCache({ api });
   DASH_URL = quickpay.BASE + "/dash";
 
   const grantMemory = createGrantMemory(config.grantFile);
@@ -493,7 +466,7 @@ async function start({
   console.log(`[start 4/6] state ready: ${config.grantFile}, ${config.noticeFile}, ${config.removalFile}`);
 
   client = createClient();
-  const loop = createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue });
+  const loop = createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue, themes });
   releaseRetries = loop.releaseRetries;
   rememberCheckout = loop.rememberCheckout;
 

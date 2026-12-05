@@ -39,7 +39,13 @@ test("legal links that are not safe absolute https URLs are dropped", () => {
   assert.ok(buyerLegalNotice({ terms: "http://localhost:3000/terms?lang=en", privacy: "http://localhost:3000/privacy?lang=en" }));
 });
 
-test("the /buy checkout reply passes the reported legal links to the notice", () => {
+test("the /buy checkout reply passes the reported legal links to the notice, whatever the theme", () => {
   const source = fs.readFileSync(path.join(__dirname, "..", "src", "index.js"), "utf8");
-  assert.match(source, /"-# Once payment succeeds[^"]*",\s*buyerLegalNotice\(data\.legal\),\s*\]\)/);
+  assert.match(source, /themed\("checkout", \{ url: data\.url, legal: buyerLegalNotice\(data\.legal\) \}\)/);
+  const { BOT_PRESETS, renderBotMessage } = require("../src/theme");
+  const legal = buyerLegalNotice({ terms: "https://quickpay.kotelek.dev/terms", privacy: "https://quickpay.kotelek.dev/privacy" });
+  for (const preset of [null, ...BOT_PRESETS.map((item) => item.theme)]) {
+    const texts = renderBotMessage("checkout", preset, { url: "https://quickpay.kotelek.dev/pay/x", legal }).blocks.map((block) => block.text || "");
+    assert.ok(texts.includes(legal));
+  }
 });
