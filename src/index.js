@@ -16,7 +16,7 @@ const {
   PermissionFlagsBits,
 } = require("discord.js");
 
-const { ConfigError, ROOT, loadConfig, misplacedState } = require("./config");
+const { ConfigError, ROOT, loadConfig } = require("./config");
 const { LockError, acquireLock } = require("./lock");
 const { createLifecycle } = require("./lifecycle");
 const { startHealthServer } = require("./health");
@@ -453,9 +453,6 @@ async function start({
     if (error instanceof ConfigError) return fail(error.message, exit);
     throw error;
   }
-
-  const misplaced = misplacedState(config, env);
-  if (misplaced.length) return fail(misplaced.join(" "), exit);
 
   const lifecycle = createLifecycle({ timeoutMs: config.shutdownTimeoutMs, exit });
   lifecycle.installSignalHandlers(proc);

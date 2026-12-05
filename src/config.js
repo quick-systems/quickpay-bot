@@ -1,6 +1,5 @@
 "use strict";
 
-const fs = require("node:fs");
 const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "..");
@@ -23,12 +22,14 @@ function resolveIn(base, value) {
   return path.isAbsolute(value) ? path.normalize(value) : path.resolve(base, value);
 }
 
-function statePaths(env = process.env) {
-  const dataDir = resolveIn(ROOT, text(env, "DATA_DIR") || "data");
+function statePaths(env = process.env, cwd = process.cwd()) {
+  const dataDir = resolveIn(cwd, text(env, "DATA_DIR") || "data");
+  const stateFile = text(env, "BOT_STATE_FILE");
+  const noticeFile = text(env, "BOT_NOTICE_FILE");
   return {
     dataDir,
-    grantFile: resolveIn(dataDir, text(env, "BOT_STATE_FILE") || "grants.json"),
-    noticeFile: resolveIn(dataDir, text(env, "BOT_NOTICE_FILE") || "notices.json"),
+    grantFile: stateFile ? resolveIn(cwd, stateFile) : path.join(dataDir, "grants.json"),
+    noticeFile: noticeFile ? resolveIn(cwd, noticeFile) : path.join(dataDir, "notices.json"),
     removalFile: path.join(dataDir, "removals.json"),
     lockFile: path.join(dataDir, "bot.lock"),
   };
@@ -81,20 +82,5 @@ function loadConfig(env = process.env) {
   };
 }
 
-function misplacedState(config, env = process.env, cwd = process.cwd()) {
-  const problems = [];
-  for (const [name, fallback, resolved] of [
-    ["BOT_STATE_FILE", "grants.json", config.grantFile],
-    ["BOT_NOTICE_FILE", "notices.json", config.noticeFile],
-  ]) {
-    const given = text(env, name);
-    const legacy = given ? path.resolve(cwd, given) : path.resolve(cwd, "data", fallback);
-    if (legacy === resolved || fs.existsSync(resolved) || !fs.existsSync(legacy)) continue;
-    problems.push(
-      `${name}: state was found at ${legacy}, but this version reads ${resolved}. Stop here, move the file to ${resolved} (or set ${name} to an absolute path), then start again.`
-    );
-  }
-  return problems;
-}
 
-module.exports = { ConfigError, ROOT, checkApiUrl, loadConfig, misplacedState, statePaths };
+module.exports = { ConfigError, ROOT, checkApiUrl, loadConfig, statePaths };

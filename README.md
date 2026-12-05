@@ -350,9 +350,9 @@ volumes:
 | `DISCORD_TOKEN` | yes | | Bot token from the Developer Portal. |
 | `BOT_SECRET` | yes | | Shared secret; must match `BOT_SECRET` in the quickpay app, or every call is a 401. |
 | `QUICKPAY_API_URL` | yes | | Base URL of the quickpay app. Must be `https://`; `http://` is only accepted for `localhost`, `127.0.0.1` and `[::1]`. |
-| `DATA_DIR` | no | `data` | Directory for all state and the lock. Relative paths are resolved from the repo root, not the current directory. |
-| `BOT_STATE_FILE` | no | `grants.json` | Grant state. Relative paths are resolved inside `DATA_DIR`. |
-| `BOT_NOTICE_FILE` | no | `notices.json` | Sent notice log. Relative paths are resolved inside `DATA_DIR`. |
+| `DATA_DIR` | no | `data` | Directory for all state and the lock. Relative paths are resolved from the directory the bot is started in. Not needed when the bot runs in its own folder. |
+| `BOT_STATE_FILE` | no | `data/grants.json` | Grant state. Relative paths are resolved from the directory the bot is started in. |
+| `BOT_NOTICE_FILE` | no | `data/notices.json` | Sent notice log. Relative paths are resolved from the directory the bot is started in. |
 | `HEALTH_PORT` | no | off | Turns on the HTTP health check on this port. |
 | `HEALTH_HOST` | no | `0.0.0.0` | Address the health check listens on. |
 | `SHUTDOWN_TIMEOUT_MS` | no | `7000` | How long a shutdown waits for work in progress (1000 to 600000). Keep it a few seconds below the host's stop timeout. |
@@ -361,10 +361,10 @@ A missing required variable, an invalid URL or an invalid number stops the bot
 at startup with exit code 1 and a message that names the variable, never its
 value. `data/removals.json` and `data/bot.lock` always live in `DATA_DIR`.
 
-If you set `BOT_STATE_FILE` or `BOT_NOTICE_FILE` to a relative path in an older
-version, it was resolved from the current directory. The bot now refuses to
-start when it finds state at that old location but not at the new one, and
-tells you where to move it.
+State paths work as in earlier versions: by default everything lives in
+`data/` under the directory the bot is started in, so an update that keeps the
+same folder keeps its state without any setting. Start the bot from its own
+folder (the one with `package.json`).
 
 ## Persistent data
 
