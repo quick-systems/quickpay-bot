@@ -236,6 +236,36 @@ role details.
 - **Outbound HTTPS** to `discord.com`, `gateway.discord.gg` and your quickpay
   URL. No inbound port is needed, unless you turn on the health check.
 
+## Pterodactyl
+
+The Node.js egg runs `npm install` and then starts the file named in
+`MAIN_FILE`. Its startup line compares `"${MAIN_FILE}" == "*.js"` with the
+pattern in quotes, so it never matches and the egg always starts the bot
+with `ts-node --esm`, not with plain `node`. The bot supports that: both
+`src/index.js` and the root `index.js` start it once, whichever way they are
+launched. The `fs.Stats constructor is deprecated` warning comes from ts-node
+on recent Node versions and is harmless.
+
+| Egg variable | Value |
+|---|---|
+| Docker image / Node version | Node 22 (20 also works) |
+| `MAIN_FILE` | `src/index.js` (or `index.js`) |
+| `AUTO_UPDATE` | `0`, unless the server folder is a git clone of this repo |
+| `NODE_PACKAGES`, `UNNODE_PACKAGES` | empty |
+| `NODE_ARGS` | empty |
+
+Put `DISCORD_TOKEN`, `BOT_SECRET` and `QUICKPAY_API_URL` in `/home/container/.env`
+(or in the egg's variables if it has them). Keep the existing `data/` folder:
+the bot reads `data/grants.json` and `data/notices.json` from it and creates any
+missing state file (`grants.json`, `notices.json`, `removals.json`) on start,
+without touching files that exist.
+
+A healthy start prints six numbered lines, the last one
+`[start 6/6] Logged in as <bot>`. A configuration problem, a held lock or a
+failed Discord login is printed and ends the process with exit code 1, so the
+panel shows the reason instead of a silent stop. Use Stop in the panel
+(SIGINT or SIGTERM) and wait for `stopped, exit code 0` before starting again.
+
 ## Discord setup
 
 1. In the [Developer Portal](https://discord.com/developers/applications)

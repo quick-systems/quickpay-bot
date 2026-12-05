@@ -72,6 +72,8 @@ function createGrantMemory(file = statePaths().grantFile) {
     }
   }
 
+  if (!problem && !fs.existsSync(file) && save()) console.log(`created ${file} with an empty grant state`);
+
   function write(saleId, alreadyHad, { guildId, userId, roleId } = {}) {
     const previous = entries[saleId];
     entries[saleId] = { alreadyHad: Boolean(alreadyHad), at: Date.now(), guildId, userId, roleId };

@@ -61,6 +61,7 @@ function createNoticeLog(file = statePaths().noticeFile) {
   }
 
   if (dirty) save();
+  else if (!fs.existsSync(file) && save()) console.log(`created ${file} with an empty notice log`);
 
   return {
     wasSent(id) {

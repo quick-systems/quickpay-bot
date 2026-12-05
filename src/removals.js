@@ -81,6 +81,8 @@ function createRemovalQueue(file = null) {
     }
   }
 
+  if (file && !fs.existsSync(file) && save()) console.log(`created ${file} with an empty role removal queue`);
+
   return {
     has(saleId) {
       return Object.hasOwn(state.jobs, saleId);
