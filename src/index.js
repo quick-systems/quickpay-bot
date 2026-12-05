@@ -6,31 +6,29 @@ const {
   Client,
   GatewayIntentBits,
   Events,
+  InteractionContextType,
   REST,
   Routes,
   SlashCommandBuilder,
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
   MessageFlags,
+  PermissionFlagsBits,
 } = require("discord.js");
 
 const { api, BASE } = require("./api");
-const {
-  GREEN,
-  RED,
-  divider,
-  ephemeral,
-  errorPanel,
-  linkSection,
-  message,
-  panel,
-  row,
-} = require("./ui");
+const { divider, ephemeral, errorPanel, linkSection, message, panel, row } = require("./ui");
+const { channelOverwriteBits, describeError } = require("./safety");
+const { createGrantMemory } = require("./grants");
+const { createNoticeLog } = require("./notices");
+const { RETRY_MIN_MS, botMember, createDeliveryLoop } = require("./delivery");
+const { buildShop, buyOptionDescription, purchasesBody, buyerLegalNotice } = require("./format");
 
 const TOKEN = process.env.DISCORD_TOKEN;
 const DASH_URL = BASE + "/dash";
 
-const pendingInteractions = new Map();
+const ROLE_SYNC_DEBOUNCE_MS = 5_000;
+const ROLE_SYNC_STAGGER_MS = 1_000;
 
 if (!TOKEN) {
   console.error("Set DISCORD_TOKEN in .env");
@@ -38,21 +36,28 @@ if (!TOKEN) {
 }
 
 process.on("unhandledRejection", (reason) => {
-  console.error("unhandled rejection:", reason);
+  console.error("unhandled rejection:", describeError(reason));
 });
 
 const commands = [
   new SlashCommandBuilder()
     .setName("buy")
     .setDescription("Buy a product from this server")
+    .setContexts(InteractionContextType.Guild)
     .addStringOption((o) =>
       o.setName("code").setDescription("Discount code (optional)").setRequired(false)
     ),
+  new SlashCommandBuilder()
+    .setName("purchases")
+    .setDescription("See what you bought in this server")
+    .setContexts(InteractionContextType.Guild),
   new SlashCommandBuilder().setName("help").setDescription("Learn how quickpay works"),
   new SlashCommandBuilder().setName("dashboard").setDescription("Get your quickpay dashboard link"),
 ].map((c) => c.toJSON());
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+const client = new Client({ intents: [GatewayIntentBits.Guilds], allowedMentions: { parse: [] } });
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function registerCommands(appId) {
   const rest = new REST({ version: "10" }).setToken(TOKEN);
@@ -66,164 +71,100 @@ client.once(Events.ClientReady, async (c) => {
     await registerCommands(c.application.id);
     console.log(`Registered ${commands.length} slash command(s).`);
   } catch (error) {
-    console.error("Command registration failed:", error);
+    console.error("Command registration failed:", describeError(error));
   }
   c.user.setActivity("your server shop");
 
-  // Hand out paid products: grant roles and DM delivery messages.
   deliverPending();
   setInterval(deliverPending, 15000);
+
+  syncAllRoles();
 });
 
-const awaitingCompletion = new Set();
+const grantMemory = createGrantMemory();
+const noticeLog = createNoticeLog();
+const { deliverPending, releaseRetries, rememberCheckout } = createDeliveryLoop({ client, api, grantMemory, noticeLog });
+const roleFingerprints = new Map();
+const lastRelease = new Map();
 
-/** Set while the backend is unreachable, so an outage is not hammered. */
-let backoffUntil = 0;
+function roleSnapshot(role) {
+  return {
+    id: role.id,
+    name: role.name,
+    color: role.colors?.primaryColor ?? role.color ?? 0,
+    position: role.position,
+    managed: role.managed,
+    permissions: role.permissions.bitfield.toString(),
+    channel_permissions: channelOverwriteBits(role.guild, role.id).toString(),
+  };
+}
 
-/** Tells the backend a sale is handed out. Returns whether it stuck. */
-async function markDelivered(saleId) {
-  const res = await api("/api/bot/deliveries/complete", {
-    method: "POST",
-    body: { sale_id: saleId },
+function roleFingerprint(guild, me) {
+  return JSON.stringify({
+    bot: me ? me.roles.highest.position : null,
+    manage: me ? me.permissions.has(PermissionFlagsBits.ManageRoles) : null,
+    roles: [...guild.roles.cache.values()]
+      .map((role) => [
+        role.id,
+        role.position,
+        role.managed,
+        role.permissions.bitfield.toString(),
+        channelOverwriteBits(guild, role.id).toString(),
+      ])
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
   });
-  if (res.error) {
-    console.error(`could not mark sale ${saleId} delivered:`, res.message);
-    return false;
-  }
-  awaitingCompletion.delete(saleId);
-  return true;
 }
 
-async function deliverPending() {
-  if (Date.now() < backoffUntil) return;
-
-  const data = await api("/api/bot/deliveries");
-  if (data.error || !Array.isArray(data.deliveries)) {
-    backoffUntil = Date.now() + 60_000;
-    if (data.error) console.error("could not fetch deliveries:", data.message);
-    return;
-  }
-  backoffUntil = 0;
-
-  await announceCheckouts(data.checkouts);
-
-  for (const d of data.deliveries) {
-    // Handed out already on an earlier tick; the backend just never heard.
-    if (awaitingCompletion.has(d.sale_id)) {
-      await markDelivered(d.sale_id);
-      continue;
-    }
-
-    let roleOk = true;
-    try {
-      if (d.grant_role_id) {
-        const guild = await client.guilds.fetch(d.guild_id).catch(() => null);
-        const member = guild ? await guild.members.fetch(d.discord_user_id).catch(() => null) : null;
-        if (member) {
-          await member.roles.add(d.grant_role_id);
-        } else {
-          roleOk = false;
-        }
-      }
-    } catch (error) {
-      roleOk = false;
-      console.error(`role grant failed for sale ${d.sale_id}:`, error?.message || error);
-    }
-
-    if (!d.grant_role_id || roleOk) {
-      const user = await client.users.fetch(d.discord_user_id).catch(() => null);
-      if (user) {
-        await user
-          .send(message(deliveryPanel(d)))
-          .catch(() => {}); // DMs closed - best effort, does not block completion
-      }
-      // Flip the buyer's original "Almost there" message to "payment complete".
-      const pending = pendingInteractions.get(d.discord_user_id);
-      if (pending) {
-        pendingInteractions.delete(d.discord_user_id);
-        pending.interaction
-          .editReply(
-            message(
-              panel(
-                [
-                  "## Payment complete",
-                  divider(),
-                  `**${d.product}** is yours. Check your DMs for the details.`,
-                ],
-                { color: GREEN }
-              )
-            )
-          )
-          .catch(() => {}); // token expired (>15 min) - the DM already confirmed it
-      }
-
-      awaitingCompletion.add(d.sale_id);
-      await markDelivered(d.sale_id);
-    }
-  }
-
-  // Drop checkout messages we can no longer edit, so the map does not grow.
-  const cutoff = Date.now() - 16 * 60 * 1000;
-  for (const [key, value] of pendingInteractions) {
-    if (value.at < cutoff) pendingInteractions.delete(key);
-  }
+function releaseIfChanged(guild, me) {
+  const fingerprint = roleFingerprint(guild, me);
+  if (roleFingerprints.get(guild.id) === fingerprint) return;
+  if (Date.now() - (lastRelease.get(guild.id) ?? 0) < RETRY_MIN_MS) return;
+  roleFingerprints.set(guild.id, fingerprint);
+  lastRelease.set(guild.id, Date.now());
+  releaseRetries(guild.id);
 }
 
-async function announceCheckouts(checkouts) {
-  if (!Array.isArray(checkouts)) return;
-
-  for (const c of checkouts) {
-    const pending = pendingInteractions.get(c.discord_user_id);
-    if (pending) {
-      if (c.status === "EXPIRED") pendingInteractions.delete(c.discord_user_id);
-      await pending.interaction.editReply(message(checkoutPanel(c))).catch(() => {});
-    }
-
-    const res = await api("/api/bot/checkouts/announced", {
+async function syncRoles(guild) {
+  try {
+    const me = await botMember(guild).catch(() => null);
+    const res = await api("/api/bot/guild/roles", {
       method: "POST",
-      body: { pay_link_id: c.id },
+      body: {
+        guild_id: guild.id,
+        name: guild.name,
+        roles: [...guild.roles.cache.values()].map(roleSnapshot),
+        bot_position: me ? me.roles.highest.position : null,
+      },
     });
-    if (res.error) console.error(`could not ack checkout ${c.id}:`, res.message);
+    if (res.error) {
+      console.error(`role sync failed for guild ${guild.id}:`, res.message);
+      return;
+    }
+    releaseIfChanged(guild, me);
+  } catch (error) {
+    console.error(`role sync failed for guild ${guild.id}:`, error?.message || error);
   }
 }
 
-/** What replaces "Almost there" when a checkout ends without a payment. */
-function checkoutPanel({ status, product }) {
-  const name = product ? `**${product}**` : "your order";
+const roleSyncTimers = new Map();
 
-  return panel(
-    status === "EXPIRED"
-      ? [
-          "## Payment link expired",
-          divider(),
-          `The link for ${name} timed out before it was paid, and nothing was charged.`,
-          divider(),
-          "-# Run `/buy` again to get a fresh link.",
-        ]
-      : [
-          "## Payment canceled",
-          divider(),
-          `Checkout for ${name} was closed and nothing was charged.`,
-          divider(),
-          "-# Run `/buy` again whenever you are ready.",
-        ],
-    { color: RED }
+function queueRoleSync(guildId) {
+  clearTimeout(roleSyncTimers.get(guildId));
+  roleSyncTimers.set(
+    guildId,
+    setTimeout(() => {
+      roleSyncTimers.delete(guildId);
+      const guild = client.guilds.cache.get(guildId);
+      if (guild) syncRoles(guild);
+    }, ROLE_SYNC_DEBOUNCE_MS)
   );
 }
 
-/** The DM a buyer gets once their purchase is handed out. */
-function deliveryPanel(d) {
-  return panel(
-    [
-      "## Purchase complete",
-      divider(),
-      `Thanks for your support — **${d.product}** is now yours.`,
-      d.grant_role_id ? "-# Your role has been added in the server." : null,
-      d.delivery_message ? divider() : null,
-      d.delivery_message ? `### From the seller\n${d.delivery_message}` : null,
-    ],
-    { color: GREEN }
-  );
+async function syncAllRoles() {
+  for (const guild of client.guilds.cache.values()) {
+    await syncRoles(guild);
+    await wait(ROLE_SYNC_STAGGER_MS);
+  }
 }
 
 async function syncGuild(guildId, fields, label) {
@@ -234,12 +175,27 @@ async function syncGuild(guildId, fields, label) {
   if (res.error) console.error(`${label} sync failed:`, res.message);
 }
 
-client.on(Events.GuildCreate, (guild) => {
-  syncGuild(guild.id, { name: guild.name, added: true }, "guild add");
+client.on(Events.GuildCreate, async (guild) => {
+  await syncGuild(guild.id, { name: guild.name, added: true }, "guild add");
+  await syncRoles(guild);
 });
 
 client.on(Events.GuildDelete, (guild) => {
+  clearTimeout(roleSyncTimers.get(guild.id));
+  roleSyncTimers.delete(guild.id);
+  roleFingerprints.delete(guild.id);
+  lastRelease.delete(guild.id);
   syncGuild(guild.id, { added: false }, "guild remove");
+});
+
+client.on(Events.GuildRoleCreate, (role) => queueRoleSync(role.guild.id));
+client.on(Events.GuildRoleUpdate, (_old, role) => queueRoleSync(role.guild.id));
+client.on(Events.GuildRoleDelete, (role) => queueRoleSync(role.guild.id));
+client.on(Events.ChannelCreate, (channel) => channel.guild && queueRoleSync(channel.guild.id));
+client.on(Events.ChannelUpdate, (_old, channel) => channel.guild && queueRoleSync(channel.guild.id));
+client.on(Events.ChannelDelete, (channel) => channel.guild && queueRoleSync(channel.guild.id));
+client.on(Events.GuildMemberUpdate, (_old, member) => {
+  if (member.id === client.user?.id) queueRoleSync(member.guild.id);
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -248,11 +204,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (interaction.commandName === "help") return await help(interaction);
       if (interaction.commandName === "dashboard") return await dashboard(interaction);
       if (interaction.commandName === "buy") return await buy(interaction);
+      if (interaction.commandName === "purchases") return await purchases(interaction);
     } else if (interaction.isStringSelectMenu() && interaction.customId.startsWith("qp_buy")) {
       return await handleBuySelect(interaction);
     }
   } catch (error) {
-    console.error("interaction error:", error);
+    console.error("interaction error:", describeError(error));
     if (!interaction.isRepliable()) return;
     const payload = message(errorPanel("Something went wrong. Try again in a moment."));
     const respond =
@@ -270,11 +227,12 @@ async function help(interaction) {
         "## How quickpay works",
         divider(),
         "quickpay turns this server into a shop. Sellers connect their own Stripe account, " +
-          "so payments go straight to them — quickpay never holds the money.",
+          "so payments go straight to them. quickpay never holds the money.",
         divider(),
         "### Commands\n" +
-          "**`/buy`** — browse and buy what this server sells\n" +
-          "**`/dashboard`** — manage your products, codes and payouts",
+          "**`/buy`**: browse and buy what this server sells\n" +
+          "**`/purchases`**: see what you bought here, including your codes\n" +
+          "**`/dashboard`**: manage your products, codes and payouts",
         divider(),
         "-# Free to start, with a small fee per sale. Pro removes the fee entirely.",
       ])
@@ -297,50 +255,67 @@ async function dashboard(interaction) {
   );
 }
 
+const SELLER_STATUS = {
+  no_owner:
+    "This server's shop is not linked to a seller account yet. The Discord server owner can link one in the quickpay dashboard.",
+  no_stripe:
+    "This server's seller has not connected Stripe yet, so nothing can be sold here. Only the account that receives payments can fix it.",
+  stripe_incomplete:
+    "This server's seller still has to finish Stripe setup before anything can be sold. Only the account that receives payments can finish it.",
+};
+
 async function buy(interaction) {
+  if (!interaction.inGuild()) {
+    return interaction.reply(ephemeral(errorPanel("Run `/buy` inside a server.")));
+  }
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  const code = (interaction.options.getString("code") || "").trim().toUpperCase();
+  const code = (interaction.options.getString("code") || "").trim().toUpperCase().slice(0, 80);
 
-  const data = await api(`/api/bot/products?guild_id=${interaction.guildId}`);
-  if (data.error) {
+  const data = await api(`/api/bot/products?guild_id=${encodeURIComponent(interaction.guildId)}`);
+  if (data.error || !Array.isArray(data.products)) {
     return interaction.editReply(message(errorPanel("Couldn't load products. Try again in a moment.")));
   }
   if (!data.can_sell) {
-    return interaction.editReply(
-      message(errorPanel("This server has not connected Stripe yet, so nothing can be sold here."))
-    );
+    const reason =
+      SELLER_STATUS[data.status] ?? "This server cannot take payments yet, so nothing can be sold here.";
+    return interaction.editReply(message(errorPanel(reason, "Shop not open yet")));
   }
   if (!data.products.length) {
-    return interaction.editReply(message(errorPanel("This server has no products yet.")));
+    return interaction.editReply(message(errorPanel("This server has no products yet.", "Nothing on sale")));
   }
 
-  const products = data.products.slice(0, 25);
+  const shop = buildShop(data.products);
 
-  const menu = new StringSelectMenuBuilder()
-    // The code is carried in the custom id so the select handler can read it.
-    .setCustomId(`qp_buy:${code}`)
-    .setPlaceholder("Select a product")
-    .addOptions(
-      products.map((p) =>
-        new StringSelectMenuOptionBuilder()
-          .setLabel(p.name.slice(0, 100))
-          .setDescription(`${p.price.toFixed(2)} ${p.currency}`)
-          .setValue(p.id)
-      )
-    );
+  const menu = shop.selectable.length
+    ? new StringSelectMenuBuilder()
+        .setCustomId(`qp_buy:${code}`)
+        .setPlaceholder("Select a product")
+        .addOptions(
+          shop.selectable.map((p) =>
+            new StringSelectMenuOptionBuilder()
+              .setLabel(p.name.slice(0, 100))
+              .setDescription(buyOptionDescription(p))
+              .setValue(p.id)
+          )
+        )
+    : null;
+
+  const notes = [
+    shop.hiddenCount ? `-# ${shop.hiddenCount} more did not fit in this list.` : null,
+    shop.overflow ? `-# Only the first ${shop.selectable.length} products on sale fit in the menu.` : null,
+  ].filter(Boolean);
 
   await interaction.editReply(
     message(
       panel([
         "## Shop",
         divider(),
-        products
-          .map((p) => `**${p.name}** · \`${p.price.toFixed(2)} ${p.currency}\``)
-          .join("\n"),
+        shop.listing,
+        notes.length ? notes.join("\n") : null,
         divider(),
-        code ? `Discount code **${code}** will be applied at checkout.` : null,
-        row(menu),
+        code && menu ? `Discount code **${code}** will be applied at checkout.` : null,
+        menu ? row(menu) : "Everything here is sold out right now. Check back later.",
       ])
     )
   );
@@ -363,7 +338,14 @@ async function handleBuySelect(interaction) {
   });
 
   if (data.error || !data.url) {
-    return interaction.editReply(message(errorPanel(data.message || "Couldn't start checkout.")));
+    const expected = [404, 409, 422, 429].includes(data.status);
+    return interaction.editReply(
+      message(
+        expected
+          ? errorPanel(data.message || "Couldn't start checkout.", "Can't buy this right now")
+          : errorPanel("Couldn't start checkout. Try again in a moment.")
+      )
+    );
   }
 
   await interaction.editReply(
@@ -371,18 +353,58 @@ async function handleBuySelect(interaction) {
       panel([
         "## Almost there",
         divider(),
-        linkSection("Your payment link is ready — finish it in your browser.", {
+        linkSection("Your payment link is ready. Finish it in your browser.", {
           label: "Pay now",
           url: data.url,
         }),
         divider(),
         "-# Once payment succeeds your product is delivered automatically and you get a DM.",
+        buyerLegalNotice(data.legal),
       ])
     )
   );
 
-  // Remember this message so delivery can flip it to "payment complete".
-  pendingInteractions.set(interaction.user.id, { interaction, at: Date.now() });
+  rememberCheckout(interaction, typeof data.pay_link_id === "string" ? data.pay_link_id : null);
+}
+
+async function purchases(interaction) {
+  if (!interaction.inGuild()) {
+    return interaction.reply(ephemeral(errorPanel("Run `/purchases` inside a server.")));
+  }
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const query = `guild_id=${encodeURIComponent(interaction.guildId)}&user_id=${encodeURIComponent(interaction.user.id)}`;
+  const data = await api(`/api/bot/purchases?${query}`);
+  if (data.error || !Array.isArray(data.purchases)) {
+    return interaction.editReply(message(errorPanel("Couldn't load your purchases. Try again in a moment.")));
+  }
+
+  if (!data.purchases.length) {
+    return interaction.editReply(
+      message(
+        panel([
+          "## Your purchases",
+          divider(),
+          "You have not bought anything here yet. Use /buy to see what is on sale.",
+        ])
+      )
+    );
+  }
+
+  const { body, shown } = purchasesBody(data.purchases);
+
+  await interaction.editReply(
+    message(
+      panel([
+        "## Your purchases",
+        divider(),
+        body,
+        shown >= 15 || shown < data.purchases.length
+          ? `-# Showing your latest ${shown} ${shown === 1 ? "purchase" : "purchases"} in this server.`
+          : null,
+      ])
+    )
+  );
 }
 
 client.login(TOKEN);
