@@ -2,7 +2,8 @@
 
 const { PermissionFlagsBits } = require("discord.js");
 
-const { GREEN, RED, divider, message, panel } = require("./ui");
+const { divider, fromRender, message, panel } = require("./ui");
+const { DEFAULT_BOT_THEME, renderBotMessage } = require("./theme");
 const { channelOverwriteBits, describeError, roleProblem } = require("./safety");
 const { DIVIDER, deliveryBlocks, noticeBlocks, revocationBlocks } = require("./format");
 const { createRemovalQueue } = require("./removals");
@@ -68,7 +69,15 @@ function revocationReason(r) {
   return r.refunded ? "refunded" : "expired";
 }
 
-function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue = createRemovalQueue(null) }) {
+const LOST_LINE = "-# Lost this message? Run /purchases in the server to see it again.";
+
+function themedDelivery(theme, product, blocks) {
+  const extra = blocks.slice(3).filter((block) => block !== LOST_LINE).map((block) => (block === DIVIDER ? "divider" : block));
+  return renderBotMessage("delivery", theme, { product, extra, showFooter: blocks.includes(LOST_LINE) });
+}
+
+function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue = createRemovalQueue(null), themes = null }) {
+  const themeFor = async (guildId) => (themes && guildId ? themes.get(guildId).catch(() => DEFAULT_BOT_THEME) : DEFAULT_BOT_THEME);
   const pendingInteractions = new Map();
   const awaitingCompletion = new Map();
   const deliveryRetry = new Map();
@@ -273,7 +282,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
 
     let dmSent = false;
     try {
-      dmSent = await sendDm(d.discord_user_id, message(toPanel(blocks, { color: GREEN })));
+      dmSent = await sendDm(d.discord_user_id, message(fromRender(themedDelivery(await themeFor(d.guild_id), d.product, blocks))));
     } catch (error) {
       console.error(`DM failed for sale ${d.sale_id}:`, error?.message || error);
     }
@@ -283,21 +292,9 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
     const pending = key ? pendingInteractions.get(key) : null;
     if (pending) {
       pendingInteractions.delete(key);
+      const completeTheme = await themeFor(d.guild_id);
       pending.interaction
-        .editReply(
-          message(
-            panel(
-              [
-                "## Payment complete",
-                divider(),
-                dmSent
-                  ? `**${d.product}** is yours. Check your DMs for the details.`
-                  : `**${d.product}** is yours. Your DMs are closed, so run \`/purchases\` to see the details.`,
-              ],
-              { color: GREEN }
-            )
-          )
-        )
+        .editReply(message(fromRender(renderBotMessage("complete", completeTheme, { product: d.product, dmSent }))))
         .catch(() => {});
     }
     return done;
@@ -502,7 +499,8 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
       const pending = key ? pendingInteractions.get(key) : null;
       if (pending) {
         if (c.status === "EXPIRED") pendingInteractions.delete(key);
-        await pending.interaction.editReply(message(checkoutPanel(c))).catch(() => {});
+        const theme = await themeFor(pending.guildId);
+        await pending.interaction.editReply(message(fromRender(checkoutPanel(c, theme)))).catch(() => {});
       }
 
       const res = await api("/api/bot/checkouts/announced", {
@@ -637,27 +635,8 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
   };
 }
 
-function checkoutPanel({ status, product }) {
-  const name = product ? `**${product}**` : "your order";
-
-  return panel(
-    status === "EXPIRED"
-      ? [
-          "## Payment link expired",
-          divider(),
-          `The link for ${name} timed out before it was paid, and nothing was charged.`,
-          divider(),
-          "-# Run `/buy` again to get a fresh link.",
-        ]
-      : [
-          "## Payment canceled",
-          divider(),
-          `Checkout for ${name} was closed and nothing was charged.`,
-          divider(),
-          "-# Run `/buy` again whenever you are ready.",
-        ],
-    { color: RED }
-  );
+function checkoutPanel({ status, product }, theme = DEFAULT_BOT_THEME) {
+  return renderBotMessage(status === "EXPIRED" ? "expired" : "canceled", theme, { product });
 }
 
 module.exports = { DISCORD, RETRY_MIN_MS, botMember, createDeliveryLoop, isCode };
