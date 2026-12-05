@@ -1,5 +1,6 @@
 "use strict";
 
+const fs = require("node:fs");
 const path = require("node:path");
 
 const {
@@ -17,6 +18,8 @@ const {
 } = require("discord.js");
 
 const { ConfigError, ROOT, loadConfig } = require("./config");
+
+const VERSION = require("../package.json").version;
 const { LockError, acquireLock } = require("./lock");
 const { createLifecycle } = require("./lifecycle");
 const { startHealthServer } = require("./health");
@@ -446,6 +449,7 @@ async function start({
   register = registerCommands,
   apiOverride = null,
 } = {}) {
+  console.log(`[start 1/6] quickpay-bot ${VERSION} on Node ${process.version}, pid ${process.pid}, working directory ${process.cwd()}`);
   let config;
   try {
     config = loadConfig(env);
@@ -453,6 +457,8 @@ async function start({
     if (error instanceof ConfigError) return fail(error.message, exit);
     throw error;
   }
+
+  console.log(`[start 2/6] configuration ok, quickpay API ${new URL(config.apiUrl).origin}, data directory ${config.dataDir}`);
 
   const lifecycle = createLifecycle({ timeoutMs: config.shutdownTimeoutMs, exit });
   lifecycle.installSignalHandlers(proc);
@@ -470,7 +476,7 @@ async function start({
     throw error;
   }
   proc.on("exit", () => lock.release());
-  console.log(`data directory ${config.dataDir}, lock held by pid ${lock.info.pid} on ${lock.info.hostname}`);
+  console.log(`[start 3/6] single instance lock ${config.lockFile} held by pid ${lock.info.pid} on ${lock.info.hostname}`);
 
   track = lifecycle.track;
   shuttingDown = () => lifecycle.stopping;
@@ -484,6 +490,7 @@ async function start({
   const grantMemory = createGrantMemory(config.grantFile);
   const noticeLog = createNoticeLog(config.noticeFile);
   const removalQueue = createRemovalQueue(config.removalFile);
+  console.log(`[start 4/6] state ready: ${config.grantFile}, ${config.noticeFile}, ${config.removalFile}`);
 
   client = createClient();
   const loop = createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue });
@@ -501,7 +508,7 @@ async function start({
     track(
       (async () => {
         health.ready = true;
-        console.log(`Logged in as ${c.user.tag} (application ${c.application.id})`);
+        console.log(`[start 6/6] Logged in as ${c.user.tag} (application ${c.application.id}), polling quickpay`);
         console.log(`Set DISCORD_BOT_CLIENT_ID=${c.application.id} in quickpay so invites add THIS bot.`);
         try {
           await register(config.token, c.application.id);
@@ -549,6 +556,7 @@ async function start({
     }
   }
 
+  console.log("[start 5/6] logging in to Discord");
   client.login(config.token).catch((error) => {
     console.error("Discord login failed:", describeError(error));
     lifecycle.shutdown(1, "Discord login failed");
@@ -559,10 +567,25 @@ async function start({
 
 module.exports = { start, commands };
 
-if (require.main === module) {
+function launchedDirectly(entry = process.argv[1], mainModule = require.main) {
+  if (mainModule === module) return true;
+  if (!entry) return false;
+  try {
+    return fs.realpathSync(path.resolve(entry)) === fs.realpathSync(__filename);
+  } catch {
+    return false;
+  }
+}
+
+function run() {
   require("dotenv").config({ path: path.join(ROOT, ".env") });
-  start().catch((error) => {
+  return start().catch((error) => {
     console.error("quickpay-bot crashed while starting:", describeError(error));
     process.exit(1);
   });
 }
+
+module.exports.launchedDirectly = launchedDirectly;
+module.exports.run = run;
+
+if (launchedDirectly()) run();
