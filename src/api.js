@@ -1,6 +1,14 @@
 "use strict";
 
 const BASE = (process.env.QUICKPAY_API_URL || "https://quickpay.kotelek.dev").replace(/\/$/, "");
+
+{
+  const url = new URL(BASE);
+  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (url.protocol !== "https:" && !(local && url.protocol === "http:")) {
+    throw new Error("QUICKPAY_API_URL must use https");
+  }
+}
 const SECRET = process.env.BOT_SECRET || "";
 const TIMEOUT_MS = 10_000;
 
@@ -15,7 +23,7 @@ async function api(path, { method = "GET", body } = {}) {
         ...(body ? { "Content-Type": "application/json" } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
-      // Without a deadline a hung request stalls the delivery loop forever.
+      redirect: "error",
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (error) {
@@ -39,6 +47,9 @@ async function api(path, { method = "GET", body } = {}) {
       error: true,
       status: res.status,
       message: payload?.message || `Request failed (${res.status})`,
+      ...(payload?.held === true
+        ? { held: true, reason: typeof payload.reason === "string" ? payload.reason : null, keep_role: payload.keep_role === true }
+        : {}),
     };
   }
 

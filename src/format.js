@@ -1,0 +1,240 @@
+"use strict";
+
+const DIVIDER = Symbol("divider");
+const MAX_MENU_OPTIONS = 25;
+const SHOP_BUDGET = 3200;
+const PURCHASES_BUDGET = 3400;
+const PURCHASE_MESSAGE_MAX = 600;
+const ZERO_DECIMAL = new Set(["JPY"]);
+
+function money(amount, currency) {
+  return `${Number(amount).toFixed(ZERO_DECIMAL.has(currency) ? 0 : 2)} ${currency}`;
+}
+
+function unix(iso) {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+function durationLabel(days) {
+  const n = Number(days);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  return n === 1 ? "1 day" : `${n} days`;
+}
+
+function isSoldOut(product) {
+  return product.stock === 0;
+}
+
+function buyOptionDescription(product) {
+  const parts = [money(product.price, product.currency)];
+  if (typeof product.stock === "number") parts.push(`${product.stock} left`);
+  const duration = product.grants_role ? durationLabel(product.role_duration_days) : null;
+  if (duration) parts.push(`${duration} access`);
+  return parts.join(" · ").slice(0, 100);
+}
+
+function oneLine(value, max) {
+  const flat = String(value ?? "").replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  return flat.length > max ? flat.slice(0, max - 3).trimEnd() + "..." : flat;
+}
+
+function buyListingEntry(product, descriptionMax = 300) {
+  if (isSoldOut(product)) return `~~${product.name}~~ · sold out`;
+  const head = `**${product.name}** · \`${buyOptionDescription(product)}\``;
+  const description = oneLine(product.description, descriptionMax);
+  return description ? `${head}\n-# ${description}` : head;
+}
+
+function buildShop(products, { maxOptions = MAX_MENU_OPTIONS, budget = SHOP_BUDGET } = {}) {
+  const list = Array.isArray(products) ? products : [];
+  const buyable = list.filter((p) => !isSoldOut(p));
+  const selectable = buyable.slice(0, maxOptions);
+  const shownIds = new Set(selectable.map((p) => p.id));
+  const listed = list.filter((p) => shownIds.has(p.id) || isSoldOut(p));
+
+  let listing = "";
+  let hidden = 0;
+  for (const max of [300, 120, 0]) {
+    const entries = listed.map((p) => buyListingEntry(p, max));
+    listing = "";
+    hidden = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const next = listing ? `${listing}\n\n${entries[i]}` : entries[i];
+      if (next.length > budget) {
+        hidden = entries.length - i;
+        break;
+      }
+      listing = next;
+    }
+    if (!hidden) break;
+  }
+
+  return {
+    selectable,
+    listing,
+    hiddenCount: hidden,
+    overflow: buyable.length - selectable.length,
+  };
+}
+
+function purchaseStatus(purchase) {
+  if (purchase.refunded) return "Refunded";
+  if (purchase.dispute_lost) return "Reversed after a payment dispute";
+  if (purchase.disputed) return purchase.delivered ? "Delivered · Payment disputed" : "On hold, payment disputed";
+  if (purchase.delivered) return "Delivered";
+  return "Pending";
+}
+
+function isReversed(purchase) {
+  return Boolean(purchase.refunded || purchase.dispute_lost);
+}
+
+function inlineCode(code) {
+  const value = String(code);
+  return value.includes("`") ? `\`\` ${value} \`\`` : `\`${value}\``;
+}
+
+function purchaseLine(purchase, now = Date.now()) {
+  const created = unix(purchase.created_at);
+  const head =
+    `**${purchase.product}** · \`${money(purchase.amount, purchase.currency)}\`` +
+    (created ? ` · <t:${created}:d>` : "");
+
+  const details = [purchaseStatus(purchase)];
+  if (purchase.grants_role && !isReversed(purchase) && purchase.delivered) {
+    const expires = unix(purchase.role_expires_at);
+    if (purchase.role_removed || (expires && expires * 1000 <= now)) details.push("Role ended");
+    else if (expires) details.push(`Role ends <t:${expires}:R>`);
+  }
+
+  const lines = [head, `-# ${details.join(" · ")}`];
+  const withheld = isReversed(purchase) || Boolean(purchase.disputed);
+  if (purchase.code && !withheld) lines.push(`Code: ||${inlineCode(purchase.code)}||`);
+  if (purchase.disputed && !isReversed(purchase)) lines.push("-# Codes are hidden until the dispute closes.");
+  const message = isReversed(purchase) ? "" : String(purchase.message ?? "").trim();
+  if (message) {
+    const short =
+      message.length > PURCHASE_MESSAGE_MAX
+        ? `${message.slice(0, PURCHASE_MESSAGE_MAX - 3).trimEnd()}...\n-# The full message is in the DM you got after buying.`
+        : message;
+    lines.push(`-# From the seller:\n${short}`);
+  }
+  return lines.join("\n");
+}
+
+function purchasesBody(purchases, { budget = PURCHASES_BUDGET, now = Date.now() } = {}) {
+  let body = "";
+  let shown = 0;
+  for (const purchase of purchases) {
+    const line = purchaseLine(purchase, now);
+    const next = body ? `${body}\n\n${line}` : line;
+    if (next.length > budget) break;
+    body = next;
+    shown++;
+  }
+  return { body, shown };
+}
+
+function deliveryBlocks({ product, serverName, grantsRole, roleExpiresAt, code, message }) {
+  const blocks = ["## Purchase complete", DIVIDER, `Thanks for your support. **${product}** is now yours.`];
+
+  if (grantsRole) {
+    const lines = [`-# Your role has been added in **${serverName}**.`];
+    const until = unix(roleExpiresAt);
+    if (until) lines.push(`-# It lasts until <t:${until}:D>.`);
+    blocks.push(lines.join("\n"));
+  }
+  if (code) blocks.push(DIVIDER, `### Your code\n\`\`\`\n${code}\n\`\`\``);
+  if (message) blocks.push(DIVIDER, `### From the seller\n${message}`);
+  if (code || message) blocks.push("-# Lost this message? Run /purchases in the server to see it again.");
+
+  return blocks;
+}
+
+function revocationBlocks({ product, serverName, refunded, disputeLost = false }) {
+  if (disputeLost) {
+    return [
+      "## Access ended",
+      DIVIDER,
+      `The payment for your **${product}** purchase in **${serverName}** was reversed after a dispute with your bank, so the role was removed.`,
+    ];
+  }
+  if (refunded) {
+    return [
+      "## Purchase refunded",
+      DIVIDER,
+      `Your **${product}** purchase in **${serverName}** was refunded, so the role was removed.`,
+    ];
+  }
+  return [
+    "## Access ended",
+    DIVIDER,
+    `Your **${product}** access in **${serverName}** has ended.`,
+    "-# Run /buy in the server to get it again.",
+  ];
+}
+
+const NOTICE_TITLE_MAX = 100;
+const NOTICE_BODY_MAX = 1500;
+
+function plainText(value, max) {
+  const flat = String(value ?? "")
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, " ")
+    .trim()
+    .slice(0, max);
+  return flat.replace(/[\\`*_~|<>#\-[\]()@:]/g, "\\$&");
+}
+
+function noticeBlocks({ title, body }) {
+  return [`## ${plainText(title, NOTICE_TITLE_MAX) || "quickpay"}`, DIVIDER, plainText(body, NOTICE_BODY_MAX)].filter(Boolean);
+}
+
+const LEGAL_URL_MAX = 300;
+
+function legalUrl(value) {
+  if (typeof value !== "string" || value.length > LEGAL_URL_MAX) return null;
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (url.protocol !== "https:" && !(local && url.protocol === "http:")) return null;
+  if (url.username || url.password) return null;
+  if (/[\s()<>[\]\\`*_~|]/.test(url.href)) return null;
+  return url.href;
+}
+
+function buyerLegalNotice(legal) {
+  if (!legal || typeof legal !== "object") return null;
+  const terms = legalUrl(legal.terms);
+  const privacy = legalUrl(legal.privacy);
+  if (!terms || !privacy) return null;
+  return (
+    "-# You are buying from this server's seller, who is responsible for this purchase and its delivery. " +
+    `quickpay runs the checkout. See the [terms](${terms}) and the [privacy policy](${privacy}).`
+  );
+}
+
+module.exports = {
+  DIVIDER,
+  MAX_MENU_OPTIONS,
+  money,
+  unix,
+  durationLabel,
+  isSoldOut,
+  buyOptionDescription,
+  buyListingEntry,
+  buildShop,
+  purchaseStatus,
+  purchaseLine,
+  purchasesBody,
+  deliveryBlocks,
+  revocationBlocks,
+  plainText,
+  noticeBlocks,
+  buyerLegalNotice,
+};

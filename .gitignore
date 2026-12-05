@@ -7,6 +7,9 @@ node_modules/
 # local-only production runbook (contains deployment specifics, not for GitHub)
 PRODUCTION.md
 
+# delivery state kept between restarts
+data/
+
 # misc
 .DS_Store
 npm-debug.log*
