@@ -9,6 +9,7 @@ const path = require("node:path");
 const { createDeliveryLoop } = require("../src/delivery");
 const { createGrantMemory } = require("../src/grants");
 const { createNoticeLog } = require("../src/notices");
+const { createRemovalQueue } = require("../src/removals");
 
 const GUILD = "100000000000000001";
 const BUYER = "200000000000000001";
@@ -44,6 +45,7 @@ function world({ holds = false, dmCode = null } = {}) {
         held.add(r.id);
       },
       remove: async (r) => {
+        if (hooks.remove) await hooks.remove(r);
         removed.push(r.id);
         held.delete(r.id);
       },
@@ -60,7 +62,7 @@ function world({ holds = false, dmCode = null } = {}) {
     },
   };
   const client = {
-    guilds: { fetch: async () => guild },
+    guilds: { fetch: async () => (hooks.guild ? hooks.guild() : guild) },
     users: {
       fetch: async (id) => ({
         send: async (payload) => {
@@ -81,10 +83,12 @@ function world({ holds = false, dmCode = null } = {}) {
 
   const grantFile = path.join(dir, "grants.json");
   const noticeFile = path.join(dir, "notices.json");
+  const removalFile = path.join(dir, "removals.json");
   const build = () => {
     const grantMemory = createGrantMemory(grantFile);
     const noticeLog = createNoticeLog(noticeFile);
-    return { grantMemory, noticeLog, loop: createDeliveryLoop({ client, api, grantMemory, noticeLog }) };
+    const removalQueue = createRemovalQueue(removalFile);
+    return { grantMemory, noticeLog, removalQueue, loop: createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue }) };
   };
   let current = build();
 
@@ -97,6 +101,13 @@ function world({ holds = false, dmCode = null } = {}) {
     get memory() {
       return current.grantMemory;
     },
+    get queue() {
+      return current.removalQueue;
+    },
+    get loop() {
+      return current.loop;
+    },
+    removalFile,
     list(next) {
       listing = { deliveries: [], revocations: [], notices: [], ...next };
     },
@@ -931,6 +942,183 @@ test("malformed notices are ignored", async () => {
     await w.tick();
     assert.equal(w.dms.length, 0);
     assert.deepEqual(w.posted("/api/bot/notices/complete"), []);
+  } finally {
+    restore();
+    w.close();
+  }
+});
+
+function later(ms) {
+  const real = Date.now;
+  Date.now = () => real() + ms;
+  return () => {
+    Date.now = real;
+  };
+}
+
+const discordError = (code) => Object.assign(new Error(`Discord error ${code}`), { code });
+
+test("a dispute role removal that fails is saved and retried with backoff, also after a restart", async () => {
+  const restore = quiet();
+  const w = world();
+  try {
+    w.hooks.remove = async () => {
+      throw Object.assign(new Error("Internal Server Error"), { status: 500 });
+    };
+    w.reply("/api/bot/deliveries/complete", DISPUTED);
+    w.list({ deliveries: [delivery("sale_q1", { delivery_code: "SECRET-CODE" })] });
+    await w.tick();
+    assert.deepEqual(w.added, [ROLE]);
+    assert.deepEqual(w.removed, []);
+    assert.equal(w.held.has(ROLE), true);
+    assert.equal(w.queue.has("sale_q1"), true);
+    assert.equal(JSON.parse(fs.readFileSync(w.removalFile, "utf8")).jobs.sale_q1.attempts, 1);
+
+    w.list({});
+    await w.tick();
+    assert.deepEqual(w.removed, []);
+
+    w.hooks.remove = null;
+    w.restart();
+    assert.equal(w.queue.has("sale_q1"), true);
+    const back = later(2 * 60_000);
+    try {
+      await w.tick();
+    } finally {
+      back();
+    }
+    assert.deepEqual(w.removed, [ROLE]);
+    assert.equal(w.held.has(ROLE), false);
+    assert.equal(w.queue.has("sale_q1"), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(w.removalFile, "utf8")).jobs, {});
+    assert.equal(w.dms.length, 0);
+  } finally {
+    restore();
+    w.close();
+  }
+});
+
+test("a queued dispute role removal gives up when the buyer or the bot left the server", async () => {
+  for (const gone of ["member", "guild"]) {
+    const restore = quiet();
+    const w = world();
+    try {
+      w.hooks.remove = async () => {
+        throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+      };
+      w.reply("/api/bot/deliveries/complete", DISPUTED);
+      w.list({ deliveries: [delivery("sale_q2")] });
+      await w.tick();
+      assert.equal(w.queue.has("sale_q2"), true);
+
+      w.list({});
+      if (gone === "member") w.hooks.remove = async () => Promise.reject(discordError(10007));
+      else w.hooks.guild = async () => Promise.reject(discordError(10004));
+      const back = later(2 * 60_000);
+      try {
+        await w.tick();
+      } finally {
+        back();
+      }
+      assert.equal(w.queue.has("sale_q2"), false, gone);
+      assert.deepEqual(w.removed, []);
+    } finally {
+      restore();
+      w.close();
+    }
+  }
+});
+
+test("a queued dispute role removal is dropped when the sale is listed for delivery again", async () => {
+  const restore = quiet();
+  const w = world();
+  try {
+    w.hooks.remove = async () => {
+      throw Object.assign(new Error("Internal Server Error"), { status: 500 });
+    };
+    w.reply("/api/bot/deliveries/complete", DISPUTED);
+    w.list({ deliveries: [delivery("sale_q3", { delivery_code: "WON-CODE" })] });
+    await w.tick();
+    assert.equal(w.queue.has("sale_q3"), true);
+
+    w.hooks.remove = null;
+    const back = later(2 * 60_000);
+    try {
+      await w.tick();
+    } finally {
+      back();
+    }
+    assert.equal(w.queue.has("sale_q3"), false);
+    assert.deepEqual(w.removed, []);
+    assert.equal(w.held.has(ROLE), true);
+    assert.equal(w.dms.length, 1);
+  } finally {
+    restore();
+    w.close();
+  }
+});
+
+test("a revocation for a server the bot left is reported failed for a week, then given up, across a restart", async () => {
+  const restore = quiet();
+  const w = world();
+  try {
+    w.hooks.guild = async () => Promise.reject(discordError(10004));
+    w.list({ revocations: [revocation("sale_o1", { delivered: true })] });
+    await w.tick();
+    assert.equal(typeof w.posted("/api/bot/revocations/complete")[0].failed, "string");
+
+    w.restart();
+    await w.tick();
+    assert.equal(typeof w.posted("/api/bot/revocations/complete")[1].failed, "string");
+
+    w.restart();
+    const back = later(8 * 24 * 60 * 60_000);
+    try {
+      await w.tick();
+    } finally {
+      back();
+    }
+    assert.deepEqual(w.posted("/api/bot/revocations/complete")[2], { sale_id: "sale_o1" });
+    assert.deepEqual(JSON.parse(fs.readFileSync(w.removalFile, "utf8")).orphans, {});
+  } finally {
+    restore();
+    w.close();
+  }
+});
+
+test("a damaged notice file is moved aside and a notice already sent is not sent again", async () => {
+  const restore = quiet();
+  const w = world();
+  try {
+    const dir = path.dirname(w.grantFile);
+    const noticeFile = path.join(dir, "notices.json");
+    fs.writeFileSync(noticeFile, `{"ntc_9":${Date.now()},"ntc_8":${Date.now()}, "ntc_7":`);
+    w.restart();
+    const moved = fs.readdirSync(dir).filter((name) => name.startsWith("notices.json.corrupt-"));
+    assert.equal(moved.length, 1);
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(noticeFile, "utf8"))).sort(), ["ntc_8", "ntc_9"]);
+
+    w.list({ notices: [notice("ntc_9")] });
+    await w.tick();
+    assert.equal(w.dms.length, 0);
+    assert.deepEqual(w.posted("/api/bot/notices/complete"), [{ notice_id: "ntc_9" }]);
+  } finally {
+    restore();
+    w.close();
+  }
+});
+
+test("the delivery loop stops between items and reports its last successful poll", async () => {
+  const restore = quiet();
+  const w = world();
+  try {
+    assert.equal(w.loop.status().lastPollAt, null);
+    await w.tick();
+    assert.equal(typeof w.loop.status().lastPollAt, "number");
+    await w.loop.stop();
+    const before = w.calls.length;
+    await w.loop.deliverPending();
+    assert.equal(w.calls.length, before);
   } finally {
     restore();
     w.close();
