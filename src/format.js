@@ -1,5 +1,7 @@
 "use strict";
 
+const { tr } = require("./i18n");
+
 const DIVIDER = Symbol("divider");
 const MAX_MENU_OPTIONS = 25;
 const SHOP_BUDGET = 3200;
@@ -16,21 +18,21 @@ function unix(iso) {
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 }
 
-function durationLabel(days) {
+function durationLabel(days, locale = "en") {
   const n = Number(days);
   if (!Number.isInteger(n) || n <= 0) return null;
-  return n === 1 ? "1 day" : `${n} days`;
+  return tr(locale, "{count} days", { count: n });
 }
 
 function isSoldOut(product) {
   return product.stock === 0;
 }
 
-function buyOptionDescription(product) {
+function buyOptionDescription(product, locale = "en") {
   const parts = [money(product.price, product.currency)];
-  if (typeof product.stock === "number") parts.push(`${product.stock} left`);
-  const duration = product.grants_role ? durationLabel(product.role_duration_days) : null;
-  if (duration) parts.push(`${duration} access`);
+  if (typeof product.stock === "number") parts.push(tr(locale, "{count} left", { count: product.stock }));
+  const duration = product.grants_role ? durationLabel(product.role_duration_days, locale) : null;
+  if (duration) parts.push(tr(locale, "{duration} access", { duration }));
   return parts.join(" · ").slice(0, 100);
 }
 
@@ -40,14 +42,14 @@ function oneLine(value, max) {
   return flat.length > max ? flat.slice(0, max - 3).trimEnd() + "..." : flat;
 }
 
-function buyListingEntry(product, descriptionMax = 300) {
-  if (isSoldOut(product)) return `~~${product.name}~~ · sold out`;
-  const head = `**${product.name}** · \`${buyOptionDescription(product)}\``;
+function buyListingEntry(product, descriptionMax = 300, locale = "en") {
+  if (isSoldOut(product)) return `~~${product.name}~~ · ${tr(locale, "sold out")}`;
+  const head = `**${product.name}** · \`${buyOptionDescription(product, locale)}\``;
   const description = oneLine(product.description, descriptionMax);
   return description ? `${head}\n-# ${description}` : head;
 }
 
-function buildShop(products, { maxOptions = MAX_MENU_OPTIONS, budget = SHOP_BUDGET } = {}) {
+function buildShop(products, { maxOptions = MAX_MENU_OPTIONS, budget = SHOP_BUDGET, locale = "en" } = {}) {
   const list = Array.isArray(products) ? products : [];
   const buyable = list.filter((p) => !isSoldOut(p));
   const selectable = buyable.slice(0, maxOptions);
@@ -57,7 +59,7 @@ function buildShop(products, { maxOptions = MAX_MENU_OPTIONS, budget = SHOP_BUDG
   let listing = "";
   let hidden = 0;
   for (const max of [300, 120, 0]) {
-    const entries = listed.map((p) => buyListingEntry(p, max));
+    const entries = listed.map((p) => buyListingEntry(p, max, locale));
     listing = "";
     hidden = 0;
     for (let i = 0; i < entries.length; i++) {
@@ -79,12 +81,12 @@ function buildShop(products, { maxOptions = MAX_MENU_OPTIONS, budget = SHOP_BUDG
   };
 }
 
-function purchaseStatus(purchase) {
-  if (purchase.refunded) return "Refunded";
-  if (purchase.dispute_lost) return "Reversed after a payment dispute";
-  if (purchase.disputed) return purchase.delivered ? "Delivered · Payment disputed" : "On hold, payment disputed";
-  if (purchase.delivered) return "Delivered";
-  return "Pending";
+function purchaseStatus(purchase, locale = "en") {
+  if (purchase.refunded) return tr(locale, "Refunded");
+  if (purchase.dispute_lost) return tr(locale, "Reversed after a payment dispute");
+  if (purchase.disputed) return purchase.delivered ? tr(locale, "Delivered · Payment disputed") : tr(locale, "On hold, payment disputed");
+  if (purchase.delivered) return tr(locale, "Delivered");
+  return tr(locale, "Pending");
 }
 
 function isReversed(purchase) {
@@ -96,39 +98,39 @@ function inlineCode(code) {
   return value.includes("`") ? `\`\` ${value} \`\`` : `\`${value}\``;
 }
 
-function purchaseLine(purchase, now = Date.now()) {
+function purchaseLine(purchase, now = Date.now(), locale = "en") {
   const created = unix(purchase.created_at);
   const head =
     `**${purchase.product}** · \`${money(purchase.amount, purchase.currency)}\`` +
     (created ? ` · <t:${created}:d>` : "");
 
-  const details = [purchaseStatus(purchase)];
+  const details = [purchaseStatus(purchase, locale)];
   if (purchase.grants_role && !isReversed(purchase) && purchase.delivered) {
     const expires = unix(purchase.role_expires_at);
-    if (purchase.role_removed || (expires && expires * 1000 <= now)) details.push("Role ended");
-    else if (expires) details.push(`Role ends <t:${expires}:R>`);
+    if (purchase.role_removed || (expires && expires * 1000 <= now)) details.push(tr(locale, "Role ended"));
+    else if (expires) details.push(tr(locale, "Role ends {time}", { time: `<t:${expires}:R>` }));
   }
 
   const lines = [head, `-# ${details.join(" · ")}`];
   const withheld = isReversed(purchase) || Boolean(purchase.disputed);
-  if (purchase.code && !withheld) lines.push(`Code: ||${inlineCode(purchase.code)}||`);
-  if (purchase.disputed && !isReversed(purchase)) lines.push("-# Codes are hidden until the dispute closes.");
+  if (purchase.code && !withheld) lines.push(`${tr(locale, "Code")}: ||${inlineCode(purchase.code)}||`);
+  if (purchase.disputed && !isReversed(purchase)) lines.push(tr(locale, "-# Codes are hidden until the dispute closes."));
   const message = isReversed(purchase) ? "" : String(purchase.message ?? "").trim();
   if (message) {
     const short =
       message.length > PURCHASE_MESSAGE_MAX
-        ? `${message.slice(0, PURCHASE_MESSAGE_MAX - 3).trimEnd()}...\n-# The full message is in the DM you got after buying.`
+        ? `${message.slice(0, PURCHASE_MESSAGE_MAX - 3).trimEnd()}...\n${tr(locale, "-# The full message is in the DM you got after buying.")}`
         : message;
-    lines.push(`-# From the seller:\n${short}`);
+    lines.push(`-# ${tr(locale, "From the seller")}:\n${short}`);
   }
   return lines.join("\n");
 }
 
-function purchasesBody(purchases, { budget = PURCHASES_BUDGET, now = Date.now() } = {}) {
+function purchasesBody(purchases, { budget = PURCHASES_BUDGET, now = Date.now(), locale = "en" } = {}) {
   let body = "";
   let shown = 0;
   for (const purchase of purchases) {
-    const line = purchaseLine(purchase, now);
+    const line = purchaseLine(purchase, now, locale);
     const next = body ? `${body}\n\n${line}` : line;
     if (next.length > budget) break;
     body = next;
@@ -137,42 +139,43 @@ function purchasesBody(purchases, { budget = PURCHASES_BUDGET, now = Date.now() 
   return { body, shown };
 }
 
-function deliveryBlocks({ product, serverName, grantsRole, roleExpiresAt, code, message }) {
-  const blocks = ["## Purchase complete", DIVIDER, `Thanks for your support. **${product}** is now yours.`];
+function deliveryBlocks({ product, serverName, grantsRole, roleExpiresAt, code, message, locale = "en" }) {
+  const blocks = [`## ${tr(locale, "Purchase complete")}`, DIVIDER, tr(locale, "Thanks for your support. **{product}** is now yours.", { product })];
 
   if (grantsRole) {
-    const lines = [`-# Your role has been added in **${serverName}**.`];
+    const lines = [tr(locale, "-# Your role has been added in **{server}**.", { server: serverName ?? tr(locale, "the server") })];
     const until = unix(roleExpiresAt);
-    if (until) lines.push(`-# It lasts until <t:${until}:D>.`);
+    if (until) lines.push(tr(locale, "-# It lasts until {date}.", { date: `<t:${until}:D>` }));
     blocks.push(lines.join("\n"));
   }
-  if (code) blocks.push(DIVIDER, `### Your code\n\`\`\`\n${code}\n\`\`\``);
-  if (message) blocks.push(DIVIDER, `### From the seller\n${message}`);
+  if (code) blocks.push(DIVIDER, `### ${tr(locale, "Your code")}\n\`\`\`\n${code}\n\`\`\``);
+  if (message) blocks.push(DIVIDER, `### ${tr(locale, "From the seller")}\n${message}`);
   if (code || message) blocks.push("-# Lost this message? Run /purchases in the server to see it again.");
 
   return blocks;
 }
 
-function revocationBlocks({ product, serverName, refunded, disputeLost = false }) {
+function revocationBlocks({ product, serverName, refunded, disputeLost = false, locale = "en" }) {
+  const values = { product, server: serverName };
   if (disputeLost) {
     return [
-      "## Access ended",
+      `## ${tr(locale, "Access ended")}`,
       DIVIDER,
-      `The payment for your **${product}** purchase in **${serverName}** was reversed after a dispute with your bank, so the role was removed.`,
+      tr(locale, "The payment for your **{product}** purchase in **{server}** was reversed after a dispute with your bank, so the role was removed.", values),
     ];
   }
   if (refunded) {
     return [
-      "## Purchase refunded",
+      `## ${tr(locale, "Purchase refunded")}`,
       DIVIDER,
-      `Your **${product}** purchase in **${serverName}** was refunded, so the role was removed.`,
+      tr(locale, "Your **{product}** purchase in **{server}** was refunded, so the role was removed.", values),
     ];
   }
   return [
-    "## Access ended",
+    `## ${tr(locale, "Access ended")}`,
     DIVIDER,
-    `Your **${product}** access in **${serverName}** has ended.`,
-    "-# Run /buy in the server to get it again.",
+    tr(locale, "Your **{product}** access in **{server}** has ended.", values),
+    tr(locale, "-# Run /buy in the server to get it again."),
   ];
 }
 
@@ -208,14 +211,15 @@ function legalUrl(value) {
   return url.href;
 }
 
-function buyerLegalNotice(legal) {
+function buyerLegalNotice(legal, locale = "en") {
   if (!legal || typeof legal !== "object") return null;
   const terms = legalUrl(legal.terms);
   const privacy = legalUrl(legal.privacy);
   if (!terms || !privacy) return null;
-  return (
-    "-# You are buying from this server's seller, who is responsible for this purchase and its delivery. " +
-    `quickpay runs the checkout. See the [terms](${terms}) and the [privacy policy](${privacy}).`
+  return tr(
+    locale,
+    "-# You are buying from this server's seller, who is responsible for this purchase and its delivery. quickpay runs the checkout. See the [terms]({terms}) and the [privacy policy]({privacy}).",
+    { terms, privacy }
   );
 }
 

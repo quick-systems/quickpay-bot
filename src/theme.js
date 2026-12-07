@@ -1,5 +1,7 @@
 "use strict";
 
+const { botLocale, tr, trKnown } = require("./i18n");
+
 const BOT_THEME_VERSION = 1;
 const BOT_MAX_VARIANTS = 6;
 const BOT_TEXT_LIMIT = 3800;
@@ -218,10 +220,10 @@ function storedBotTheme(value) {
   return sanitizeBotTheme(value).theme;
 }
 
-function botText(theme, key, values = {}) {
+function botText(theme, key, values = {}, locale = "en") {
   const spec = BOT_TEXTS[key];
   const own = theme && isPlain(theme.texts) && typeof theme.texts[key] === "string" ? theme.texts[key] : undefined;
-  const template = own === undefined || (!own && !spec.optional) ? spec.fallback : own;
+  const template = own === undefined || (!own && !spec.optional) ? tr(locale, spec.fallback) : trKnown(locale, own);
   return template.replace(/\{(product|code)\}/g, (match, name) => (values[name] === undefined ? match : String(values[name])));
 }
 
@@ -239,9 +241,9 @@ function separator(theme) {
   return { type: theme.style.separators === "space" ? "gap" : "divider" };
 }
 
-function footerBlock(theme, now) {
+function footerBlock(theme, now, locale) {
   const lines = [];
-  const footer = botText(theme, "footer");
+  const footer = botText(theme, "footer", {}, locale);
   if (footer) lines.push(`-# ${footer}`);
   if (theme.style.timestamp) lines.push(`-# <t:${Math.floor(now / 1000)}:f>`);
   return lines.length ? { type: "text", text: lines.join("\n") } : null;
@@ -271,61 +273,63 @@ function fit(blocks) {
 }
 
 function renderBotMessage(kind, input, data = {}, now = Date.now()) {
+  const locale = botLocale(data.locale ?? (input && typeof input === "object" ? input.locale : undefined));
   const theme = storedBotTheme(input) || copy(DEFAULT_BOT_THEME);
+  const text = (key, values) => botText(theme, key, values, locale);
   const color = (key) => colorNumber(theme.colors[key]);
   const blocks = [];
-  const tail = footerBlock(theme, now);
+  const tail = footerBlock(theme, now, locale);
   let accent = color("primary");
 
   if (kind === "shop") {
     accent = color("shop");
     if (theme.media.bannerUrl) blocks.push({ type: "banner", url: theme.media.bannerUrl });
-    blocks.push(header(theme, botText(theme, "shopTitle"), botText(theme, "shopIntro"), true), separator(theme));
+    blocks.push(header(theme, text("shopTitle"), text("shopIntro"), true), separator(theme));
     if (data.listing) blocks.push({ type: "text", text: data.listing });
     if (data.notes) blocks.push({ type: "text", text: data.notes });
     blocks.push(separator(theme));
-    if (data.code && data.hasMenu) blocks.push({ type: "text", text: botText(theme, "codeNotice", { code: data.code }) });
-    blocks.push(data.hasMenu ? { type: "select", placeholder: botText(theme, "selectPlaceholder") } : { type: "text", text: botText(theme, "soldOut") });
+    if (data.code && data.hasMenu) blocks.push({ type: "text", text: text("codeNotice", { code: data.code }) });
+    blocks.push(data.hasMenu ? { type: "select", placeholder: text("selectPlaceholder") } : { type: "text", text: text("soldOut") });
   } else if (kind === "empty") {
     accent = color("warning");
-    blocks.push(header(theme, botText(theme, "emptyTitle"), "", false), separator(theme), { type: "text", text: botText(theme, "emptyBody") });
+    blocks.push(header(theme, text("emptyTitle"), "", false), separator(theme), { type: "text", text: text("emptyBody") });
   } else if (kind === "closed") {
     accent = color("warning");
-    blocks.push(header(theme, botText(theme, "closedTitle"), "", false), separator(theme), { type: "text", text: data.reason || "" });
+    blocks.push(header(theme, text("closedTitle"), "", false), separator(theme), { type: "text", text: data.reason || "" });
   } else if (kind === "checkout") {
     accent = color("checkout");
-    blocks.push(header(theme, botText(theme, "checkoutTitle"), "", true), separator(theme));
-    blocks.push({ type: "link", text: botText(theme, "checkoutBody"), label: botText(theme, "payButton"), url: data.url || "https://quickpay.kotelek.dev", emoji: theme.style.payEmoji || null });
-    blocks.push(separator(theme), { type: "text", text: `-# ${botText(theme, "checkoutFooter")}` });
+    blocks.push(header(theme, text("checkoutTitle"), "", true), separator(theme));
+    blocks.push({ type: "link", text: text("checkoutBody"), label: text("payButton"), url: data.url || "https://quickpay.kotelek.dev", emoji: theme.style.payEmoji || null });
+    blocks.push(separator(theme), { type: "text", text: `-# ${text("checkoutFooter")}` });
     if (data.legal) blocks.push({ type: "text", text: data.legal });
   } else if (kind === "complete") {
     accent = color("success");
-    const body = data.dmSent === false ? `**${data.product}** is yours. Your DMs are closed, so run \`/purchases\` to see the details.` : botText(theme, "completeBody", { product: data.product });
-    blocks.push(header(theme, botText(theme, "completeTitle"), "", false), separator(theme), { type: "text", text: body });
+    const body = data.dmSent === false ? tr(locale, "**{product}** is yours. Your DMs are closed, so run `/purchases` to see the details.", { product: data.product }) : text("completeBody", { product: data.product });
+    blocks.push(header(theme, text("completeTitle"), "", false), separator(theme), { type: "text", text: body });
   } else if (kind === "delivery") {
     accent = color("success");
-    blocks.push(header(theme, botText(theme, "deliveryTitle"), "", true), separator(theme), { type: "text", text: botText(theme, "deliveryBody", { product: data.product }) });
+    blocks.push(header(theme, text("deliveryTitle"), "", true), separator(theme), { type: "text", text: text("deliveryBody", { product: data.product }) });
     for (const extra of Array.isArray(data.extra) ? data.extra : []) {
       if (extra === "divider") blocks.push(separator(theme));
       else if (typeof extra === "string") blocks.push({ type: "text", text: extra });
     }
-    if (data.showFooter) blocks.push({ type: "text", text: `-# ${botText(theme, "deliveryFooter")}` });
+    if (data.showFooter) blocks.push({ type: "text", text: `-# ${text("deliveryFooter")}` });
   } else if (kind === "purchases") {
     accent = color("purchases");
-    blocks.push(header(theme, botText(theme, "purchasesTitle"), "", false), separator(theme));
-    blocks.push({ type: "text", text: data.body || botText(theme, "purchasesEmpty") });
+    blocks.push(header(theme, text("purchasesTitle"), "", false), separator(theme));
+    blocks.push({ type: "text", text: data.body || text("purchasesEmpty") });
     if (data.note) blocks.push({ type: "text", text: data.note });
   } else if (kind === "expired" || kind === "canceled") {
     accent = color("error");
-    const name = data.product ? `**${data.product}**` : "your order";
+    const name = data.product ? `**${data.product}**` : tr(locale, "your order");
     const body =
       kind === "expired"
-        ? [`The link for ${name} timed out before it was paid, and nothing was charged.`, "-# Run `/buy` again to get a fresh link."]
-        : [`Checkout for ${name} was closed and nothing was charged.`, "-# Run `/buy` again whenever you are ready."];
-    blocks.push(header(theme, botText(theme, kind === "expired" ? "expiredTitle" : "canceledTitle"), "", false), separator(theme), { type: "text", text: body[0] }, separator(theme), { type: "text", text: body[1] });
+        ? [tr(locale, "The link for {name} timed out before it was paid, and nothing was charged.", { name }), tr(locale, "-# Run `/buy` again to get a fresh link.")]
+        : [tr(locale, "Checkout for {name} was closed and nothing was charged.", { name }), tr(locale, "-# Run `/buy` again whenever you are ready.")];
+    blocks.push(header(theme, text(kind === "expired" ? "expiredTitle" : "canceledTitle"), "", false), separator(theme), { type: "text", text: body[0] }, separator(theme), { type: "text", text: body[1] });
   } else if (kind === "error") {
     accent = color("error");
-    blocks.push(header(theme, data.title || botText(theme, "errorTitle"), "", false), separator(theme), { type: "text", text: data.body || "Try again in a moment." });
+    blocks.push(header(theme, data.title || text("errorTitle"), "", false), separator(theme), { type: "text", text: data.body || tr(locale, "Try again in a moment.") });
   } else if (kind === "info") {
     accent = color("info");
     blocks.push(header(theme, data.title || "quickpay", "", false), separator(theme));

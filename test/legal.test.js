@@ -41,7 +41,7 @@ test("legal links that are not safe absolute https URLs are dropped", () => {
 
 test("the /buy checkout reply passes the reported legal links to the notice, whatever the theme", () => {
   const source = fs.readFileSync(path.join(__dirname, "..", "src", "index.js"), "utf8");
-  assert.match(source, /themed\("checkout", \{ url: data\.url, legal: buyerLegalNotice\(data\.legal\) \}\)/);
+  assert.match(source, /themed\("checkout", \{ url: data\.url, legal: buyerLegalNotice\(data\.legal, locale\) \}\)/);
   const { BOT_PRESETS, renderBotMessage } = require("../src/theme");
   const legal = buyerLegalNotice({ terms: "https://quickpay.kotelek.dev/terms", privacy: "https://quickpay.kotelek.dev/privacy" });
   for (const preset of [null, ...BOT_PRESETS.map((item) => item.theme)]) {
