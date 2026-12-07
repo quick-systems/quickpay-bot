@@ -32,6 +32,7 @@ const { createGrantMemory } = require("./grants");
 const { createNoticeLog } = require("./notices");
 const { RETRY_MIN_MS, botMember, createDeliveryLoop } = require("./delivery");
 const { buildShop, buyOptionDescription, purchasesBody, buyerLegalNotice } = require("./format");
+const { discordLocalizations, localeFromDiscord, tr, trKnown } = require("./i18n");
 
 const POLL_MS = 15_000;
 const ROLE_SYNC_DEBOUNCE_MS = 5_000;
@@ -41,16 +42,28 @@ const commands = [
   new SlashCommandBuilder()
     .setName("buy")
     .setDescription("Buy a product from this server")
+    .setDescriptionLocalizations(discordLocalizations("Buy a product from this server"))
     .setContexts(InteractionContextType.Guild)
     .addStringOption((o) =>
-      o.setName("code").setDescription("Discount code (optional)").setRequired(false)
+      o
+        .setName("code")
+        .setDescription("Discount code (optional)")
+        .setDescriptionLocalizations(discordLocalizations("Discount code (optional)"))
+        .setRequired(false)
     ),
   new SlashCommandBuilder()
     .setName("purchases")
     .setDescription("See what you bought in this server")
+    .setDescriptionLocalizations(discordLocalizations("See what you bought in this server"))
     .setContexts(InteractionContextType.Guild),
-  new SlashCommandBuilder().setName("help").setDescription("Learn how quickpay works"),
-  new SlashCommandBuilder().setName("dashboard").setDescription("Get your quickpay dashboard link"),
+  new SlashCommandBuilder()
+    .setName("help")
+    .setDescription("Learn how quickpay works")
+    .setDescriptionLocalizations(discordLocalizations("Learn how quickpay works")),
+  new SlashCommandBuilder()
+    .setName("dashboard")
+    .setDescription("Get your quickpay dashboard link")
+    .setDescriptionLocalizations(discordLocalizations("Get your quickpay dashboard link")),
 ].map((c) => c.toJSON());
 
 let client = null;
@@ -200,6 +213,14 @@ function wireGuildEvents() {
   client.on(Events.InteractionCreate, (interaction) => track(handleInteraction(interaction)));
 }
 
+async function localeFor(interaction) {
+  if (interaction.guildId && themes) {
+    const theme = await themes.get(interaction.guildId).catch(() => null);
+    if (theme?.locale) return theme.locale;
+  }
+  return localeFromDiscord(interaction.locale);
+}
+
 async function handleInteraction(interaction) {
   try {
     if (interaction.isChatInputCommand()) {
@@ -213,7 +234,8 @@ async function handleInteraction(interaction) {
   } catch (error) {
     console.error("interaction error:", describeError(error));
     if (!interaction.isRepliable()) return;
-    const payload = message(errorPanel("Something went wrong. Try again in a moment."));
+    const locale = await localeFor(interaction).catch(() => "en");
+    const payload = message(errorPanel(tr(locale, "Something went wrong. Try again in a moment."), tr(locale, "Something went wrong")));
     const respond =
       interaction.replied || interaction.deferred
         ? interaction.editReply(payload)
@@ -223,33 +245,34 @@ async function handleInteraction(interaction) {
 }
 
 async function help(interaction) {
+  const locale = await localeFor(interaction);
   await interaction.reply(
     message(
       panel([
-        "## How quickpay works",
+        `## ${tr(locale, "How quickpay works")}`,
         divider(),
-        "quickpay turns this server into a shop. Sellers connect their own Stripe account, " +
-          "so payments go straight to them. quickpay never holds the money.",
+        tr(locale, "quickpay turns this server into a shop. Sellers connect their own Stripe account, so payments go straight to them. quickpay never holds the money."),
         divider(),
-        "### Commands\n" +
-          "**`/buy`**: browse and buy what this server sells\n" +
-          "**`/purchases`**: see what you bought here, including your codes\n" +
-          "**`/dashboard`**: manage your products, codes and payouts",
+        `### ${tr(locale, "Commands")}\n` +
+          `**\`/buy\`**: ${tr(locale, "browse and buy what this server sells")}\n` +
+          `**\`/purchases\`**: ${tr(locale, "see what you bought here, including your codes")}\n` +
+          `**\`/dashboard\`**: ${tr(locale, "manage your products, codes and payouts")}`,
         divider(),
-        "-# Free to start, with a small fee per sale. Pro removes the fee entirely.",
+        tr(locale, "-# Free to start, with a small fee per sale. Pro removes the fee entirely."),
       ])
     )
   );
 }
 
 async function dashboard(interaction) {
+  const locale = await localeFor(interaction);
   await interaction.reply(
     ephemeral(
       panel([
-        "## Your dashboard",
+        `## ${tr(locale, "Your dashboard")}`,
         divider(),
-        linkSection("Products, discount codes, sales and payouts all live here.", {
-          label: "Open dashboard",
+        linkSection(tr(locale, "Products, discount codes, sales and payouts all live here."), {
+          label: tr(locale, "Open dashboard"),
           url: DASH_URL,
         }),
       ])
@@ -268,29 +291,30 @@ const SELLER_STATUS = {
 
 async function buy(interaction) {
   if (!interaction.inGuild()) {
-    return interaction.reply(ephemeral(errorPanel("Run `/buy` inside a server.")));
+    const locale = localeFromDiscord(interaction.locale);
+    return interaction.reply(ephemeral(errorPanel(tr(locale, "Run `/buy` inside a server."), tr(locale, "Something went wrong"))));
   }
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   const code = (interaction.options.getString("code") || "").trim().toUpperCase().slice(0, 80);
 
   const data = await api(`/api/bot/products?guild_id=${encodeURIComponent(interaction.guildId)}`);
-  if (data && !data.error && "theme" in data) themes.remember(interaction.guildId, data.theme);
+  if (data && !data.error && "theme" in data) themes.remember(interaction.guildId, data.theme, data.locale);
   const theme = await themes.get(interaction.guildId);
+  const locale = theme.locale;
   const themed = (kind, values, options) => message(fromRender(renderBotMessage(kind, theme, values), options));
   if (data.error || !Array.isArray(data.products)) {
-    return interaction.editReply(themed("error", { body: "Couldn't load products. Try again in a moment." }));
+    return interaction.editReply(themed("error", { body: tr(locale, "Couldn't load products. Try again in a moment.") }));
   }
   if (!data.can_sell) {
-    const reason =
-      SELLER_STATUS[data.status] ?? "This server cannot take payments yet, so nothing can be sold here.";
+    const reason = tr(locale, SELLER_STATUS[data.status] ?? "This server cannot take payments yet, so nothing can be sold here.");
     return interaction.editReply(themed("closed", { reason }));
   }
   if (!data.products.length) {
     return interaction.editReply(themed("empty"));
   }
 
-  const shop = buildShop(data.products);
+  const shop = buildShop(data.products, { locale });
 
   const menu = shop.selectable.length
     ? new StringSelectMenuBuilder()
@@ -299,15 +323,15 @@ async function buy(interaction) {
           shop.selectable.map((p) =>
             new StringSelectMenuOptionBuilder()
               .setLabel(p.name.slice(0, 100))
-              .setDescription(buyOptionDescription(p))
+              .setDescription(buyOptionDescription(p, locale))
               .setValue(p.id)
           )
         )
     : null;
 
   const notes = [
-    shop.hiddenCount ? `-# ${shop.hiddenCount} more did not fit in this list.` : null,
-    shop.overflow ? `-# Only the first ${shop.selectable.length} products on sale fit in the menu.` : null,
+    shop.hiddenCount ? tr(locale, "-# {count} more did not fit in this list.", { count: shop.hiddenCount }) : null,
+    shop.overflow ? tr(locale, "-# Only the first {count} products on sale fit in the menu.", { count: shop.selectable.length }) : null,
   ].filter(Boolean);
 
   await interaction.editReply(
@@ -332,47 +356,50 @@ async function handleBuySelect(interaction) {
   });
 
   const theme = await themes.get(interaction.guildId);
+  const locale = theme.locale;
   const themed = (kind, values) => message(fromRender(renderBotMessage(kind, theme, values)));
   if (data.error || !data.url) {
     const expected = [404, 409, 422, 429].includes(data.status);
     return interaction.editReply(
       expected
-        ? themed("error", { title: "Can't buy this right now", body: data.message || "Couldn't start checkout." })
-        : themed("error", { body: "Couldn't start checkout. Try again in a moment." })
+        ? themed("error", { title: tr(locale, "Can't buy this right now"), body: data.message ? trKnown(locale, data.message) : tr(locale, "Couldn't start checkout.") })
+        : themed("error", { body: tr(locale, "Couldn't start checkout. Try again in a moment.") })
     );
   }
 
-  await interaction.editReply(themed("checkout", { url: data.url, legal: buyerLegalNotice(data.legal) }));
+  await interaction.editReply(themed("checkout", { url: data.url, legal: buyerLegalNotice(data.legal, locale) }));
 
   rememberCheckout(interaction, typeof data.pay_link_id === "string" ? data.pay_link_id : null);
 }
 
 async function purchases(interaction) {
   if (!interaction.inGuild()) {
-    return interaction.reply(ephemeral(errorPanel("Run `/purchases` inside a server.")));
+    const locale = localeFromDiscord(interaction.locale);
+    return interaction.reply(ephemeral(errorPanel(tr(locale, "Run `/purchases` inside a server."), tr(locale, "Something went wrong"))));
   }
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   const query = `guild_id=${encodeURIComponent(interaction.guildId)}&user_id=${encodeURIComponent(interaction.user.id)}`;
   const data = await api(`/api/bot/purchases?${query}`);
   const theme = await themes.get(interaction.guildId);
+  const locale = theme.locale;
   const themed = (kind, values) => message(fromRender(renderBotMessage(kind, theme, values)));
   if (data.error || !Array.isArray(data.purchases)) {
-    return interaction.editReply(themed("error", { body: "Couldn't load your purchases. Try again in a moment." }));
+    return interaction.editReply(themed("error", { body: tr(locale, "Couldn't load your purchases. Try again in a moment.") }));
   }
 
   if (!data.purchases.length) {
     return interaction.editReply(themed("purchases", {}));
   }
 
-  const { body, shown } = purchasesBody(data.purchases);
+  const { body, shown } = purchasesBody(data.purchases, { locale });
 
   await interaction.editReply(
     themed("purchases", {
       body,
       note:
         shown >= 15 || shown < data.purchases.length
-          ? `-# Showing your latest ${shown} ${shown === 1 ? "purchase" : "purchases"} in this server.`
+          ? tr(locale, "-# Showing your latest {count} purchases in this server.", { count: shown })
           : null,
     })
   );

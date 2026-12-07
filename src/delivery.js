@@ -271,9 +271,11 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
     let guild = knownGuild;
     if (d.grant_role_id && !guild) guild = await fetchGuild(d.guild_id).catch(() => null);
 
+    const deliveryTheme = await themeFor(d.guild_id);
     const blocks = deliveryBlocks({
+      locale: deliveryTheme.locale,
       product: d.product,
-      serverName: guild?.name ?? "the server",
+      serverName: guild?.name ?? null,
       grantsRole: Boolean(d.grant_role_id),
       roleExpiresAt: done.role_expires_at,
       code: d.delivery_code,
@@ -282,7 +284,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
 
     let dmSent = false;
     try {
-      dmSent = await sendDm(d.discord_user_id, message(fromRender(themedDelivery(await themeFor(d.guild_id), d.product, blocks))));
+      dmSent = await sendDm(d.discord_user_id, message(fromRender(themedDelivery(deliveryTheme, d.product, blocks))));
     } catch (error) {
       console.error(`DM failed for sale ${d.sale_id}:`, error?.message || error);
     }
@@ -430,7 +432,9 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
     }
     revocationRetry.delete(r.sale_id);
 
+    const revocationTheme = await themeFor(r.guild_id);
     const blocks = revocationBlocks({
+      locale: revocationTheme.locale,
       product: r.product,
       serverName: guild.name,
       refunded: r.refunded,
