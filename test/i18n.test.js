@@ -15,7 +15,7 @@ test("every bot fallback text and preset text has a translation in every languag
     ...Object.values(BOT_TEXTS).map((spec) => spec.fallback).filter(Boolean),
     ...BOT_PRESETS.flatMap((preset) => Object.values(preset.theme.texts ?? {})),
   ];
-  const sameWord = new Set(["de:Shop", "de:Store", "it:Store", "fr:Catalogue"]);
+  const sameWord = new Set(["de:Shop", "de:Store", "it:Store", "fr:Catalogue", "nl:Shop", "nl:Store", "sv:Store", "nb:Store", "da:Store", "da:Shop", "ro:Store", "tr:Store"]);
   for (const locale of BOT_LOCALES.filter((code) => code !== "en")) {
     for (const text of english) {
       const out = trKnown(locale, text);
@@ -70,11 +70,14 @@ test("server answers from quickpay are translated, including the ones with numbe
 
 test("slash commands carry Discord localizations and user locales map back", () => {
   const map = discordLocalizations("Buy a product from this server");
-  assert.deepEqual(Object.keys(map).sort(), ["cs", "de", "es-ES", "fr", "it", "pl", "pt-BR"]);
+  assert.deepEqual(Object.keys(map).sort(), ["cs", "da", "de", "es-ES", "fi", "fr", "hu", "it", "ja", "nl", "no", "pl", "pt-BR", "ro", "sv-SE", "tr", "uk"]);
+  assert.equal(localeFromDiscord("no"), "nb");
+  assert.equal(localeFromDiscord("sv-SE"), "sv");
   assert.equal(localeFromDiscord("pt-BR"), "pt");
   assert.equal(localeFromDiscord("es-419"), "es");
   assert.equal(localeFromDiscord("en-US"), "en");
-  assert.equal(localeFromDiscord("ja"), "en");
+  assert.equal(localeFromDiscord("ja"), "ja");
+  assert.equal(localeFromDiscord("ko"), "en");
 });
 
 test("the theme cache keeps the server language next to its theme", async () => {
