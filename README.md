@@ -36,19 +36,36 @@ That means a compromised bot host leaks nothing that can move money.
 
 ## Commands
 
-| Command | Does |
-|---|---|
-| `/buy [code]` | Lists the server's products with descriptions, stock and access length, then returns a Stripe checkout link. Sold out products are shown but cannot be picked. An optional discount code is applied at checkout. |
-| `/purchases` | Ephemeral list of your latest 15 purchases in this server: status, role end date and any codes you received (behind a spoiler). |
-| `/help` | Explains what quickpay is and how selling works. |
-| `/dashboard` | Ephemeral link to the seller dashboard. |
+| Command | Where | Does |
+|---|---|---|
+| `/buy [code]` | servers only | Private shop panel: the server's products on sale (oldest first) with description, price, stock and access length, then a Stripe payment link for the one picked. Sold out products are shown crossed out but cannot be picked. The menu holds Discord's maximum of 25 products that are not sold out. `code` is an optional discount code, case insensitive, applied to the product picked. |
+| `/purchases` | servers only | Private list of your latest 15 purchases in this server: status, role end date, any codes you received (behind a spoiler) and the seller's message. |
+| `/help` | servers and DMs with the bot | Explains what quickpay is and lists the commands. In a server the answer is visible to the channel. |
+| `/dashboard` | servers and DMs with the bot | Private link to the seller dashboard (`QUICKPAY_API_URL/dash`). |
 
-`/buy` and `/purchases` only work inside a server. If the server's shop is not
-ready (no seller linked, Stripe not connected or not finished), `/buy` says
-which one it is.
+If the server's shop is not ready (no seller linked, Stripe not connected or not
+finished), `/buy` says which one it is. quickpay limits a member to 5 checkouts
+a minute per server. Reopening `/buy` for the same product and code reuses the
+open payment link, which stays valid for 24 hours (31 minutes for products with
+unique codes or a buyer limit).
 
 The bot also syncs join and leave events to the backend, so the dashboard always
 knows which servers it is in.
+
+## Server language and design
+
+Every message the bot writes (panels, DMs, `/purchases`, errors, `/help`,
+answers from quickpay) follows the server's language from the dashboard, one of
+19 locales in [`src/i18n.js`](src/i18n.js). Slash command descriptions follow
+each member's own Discord language. Texts a seller wrote, such as product names,
+delivery messages and custom panel texts, are sent as written.
+
+The look of the panels (colors, headings, separators, images, texts) comes from
+the server's published Bot design in the dashboard, rendered by
+[`src/theme.js`](src/theme.js). The bot caches a server's design and language
+for 60 seconds (`/api/bot/theme`); `/buy` refreshes it on every call. Both
+files are generated from quickpay (`node scripts/sync-bot-theme.mjs` in the
+quickpay repo) and a quickpay test fails while they differ.
 
 ## Role sync
 
@@ -276,7 +293,10 @@ panel shows the reason instead of a silent stop. Use Stop in the panel
 3. Put the application id in quickpay as `DISCORD_BOT_CLIENT_ID`. The bot
    prints it on every start. Sellers add the bot from the quickpay dashboard,
    which asks for the `bot` scope (slash commands come with it) and one
-   permission: **Manage Roles** (`268435456`).
+   permission: **Manage Roles** (`268435456`, quickpay's
+   `DISCORD_BOT_PERMISSIONS`). The invite returns the seller to
+   `<quickpay>/dash/guilds/added`, so add that URL under OAuth2, Redirects of
+   this application.
 4. In each server, **the bot's role must sit ABOVE every role it sells** in
    Server Settings, Roles. Discord refuses to grant or remove a role at or above
    the bot's highest role. Drag the bot's role up after inviting it.
@@ -438,13 +458,19 @@ Rolling deployments, blue/green deployments and more than one replica are
 A healthy start logs, in this order:
 
 ```
-data directory /app/data, lock held by pid 7 on host 3f2a...
+[start 1/6] quickpay-bot 2.0.0 on Node v22..., pid 7, working directory /app
+[start 2/6] configuration ok, quickpay API https://quickpay.kotelek.dev, data directory /app/data
+[start 3/6] single instance lock /app/data/bot.lock held by pid 7 on 3f2a...
+[start 4/6] state ready: /app/data/grants.json, /app/data/notices.json, /app/data/removals.json
 health check listening on 0.0.0.0:8080/health
+[start 5/6] logging in to Discord
 gateway shard 0 ready
-Logged in as quickpay#1234 (application 123...)
+[start 6/6] Logged in as quickpay#1234 (application 123...), polling quickpay
 Set DISCORD_BOT_CLIENT_ID=123... in quickpay so invites add THIS bot.
 Registered 4 slash command(s).
 ```
+
+The health check line only appears with `HEALTH_PORT` set.
 
 Then:
 
@@ -455,10 +481,11 @@ Then:
   `{"status":"ok","gateway_ready":true,"last_poll_at":"...","last_poll_age_seconds":3}`
   when the gateway is connected and the last successful quickpay poll is less
   than 5 minutes old, and `503` otherwise (`starting`, `degraded` or
-  `stopping`). Only `GET /health` exists. The Docker image's `HEALTHCHECK`
-  uses it when `HEALTH_PORT` is set
-  (`docker inspect --format '{{.State.Health.Status}}' quickpay-bot`) and
-  always reports healthy when it is not.
+  `stopping`). Only `/health` exists, for `GET` and `HEAD`. The Docker image's
+  `HEALTHCHECK` calls `http://127.0.0.1:$HEALTH_PORT/health` when `HEALTH_PORT`
+  is set (`docker inspect --format '{{.State.Health.Status}}' quickpay-bot`)
+  and always reports healthy when it is not, so keep `HEALTH_HOST` at its
+  default or on an address that includes the loopback interface.
 
 Gateway drops are normal: discord.js reconnects by itself, and the bot logs
 `gateway shard 0 disconnected`, `reconnecting` and `resumed`. Only an
