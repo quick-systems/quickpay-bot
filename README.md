@@ -38,7 +38,7 @@ That means a compromised bot host leaks nothing that can move money.
 
 | Command | Where | Does |
 |---|---|---|
-| `/buy [code]` | servers only | Private shop panel: the server's products on sale (oldest first) with description, price, stock and access length, then a Stripe payment link for the one picked. Sold out products are shown crossed out but cannot be picked. The menu holds Discord's maximum of 25 products that are not sold out. `code` is an optional discount code, case insensitive, applied to the product picked. |
+| `/buy [code]` | servers only | Private shop panel: the server's products on sale (oldest first) with description, price, stock and access length, then a Stripe payment link for the one picked. Sold out products are shown crossed out but cannot be picked. The menu holds Discord's maximum of 25 products that are not sold out. `code` is an optional discount code, case insensitive, applied to the product picked. A pay what you want product shows "Pay what you want, from <minimum>" and opens a form for the amount, an optional public name and a message (at most 200 characters, no links) before the payment link; discount codes do not apply to it. |
 | `/purchases` | servers only | Private list of your latest 15 purchases in this server: status, role end date, any codes you received (behind a spoiler) and the seller's message. |
 | `/subscriptions` | servers only | Private list of your role subscriptions in this server (up to 6): price, status and the next payment or end date, each with a **Manage subscription** button. |
 | `/help` | servers and DMs with the bot | Explains what quickpay is and lists the commands. In a server the answer is visible to the channel. |

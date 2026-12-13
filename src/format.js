@@ -37,11 +37,32 @@ const perYear = (product, locale) =>
 
 function buyOptionDescription(product, locale = "en") {
   if (isSubscription(product)) return [perMonth(product, locale), perYear(product, locale)].filter(Boolean).join(" · ").slice(0, 100);
-  const parts = [money(product.price, product.currency)];
+  const parts = [
+    product.tip
+      ? tr(locale, "Pay what you want, from {amount}", { amount: money(product.tip.min, product.currency) })
+      : money(product.price, product.currency),
+  ];
   if (typeof product.stock === "number") parts.push(tr(locale, "{count} left", { count: product.stock }));
   const duration = product.grants_role ? durationLabel(product.role_duration_days, locale) : null;
   if (duration) parts.push(tr(locale, "{duration} access", { duration }));
   return parts.join(" · ").slice(0, 100);
+}
+
+// Pay what you want products carry their range in the menu value, so the amount form opens at once.
+function buyOptionValue(product) {
+  if (!product.tip) return product.id;
+  return `tip|${product.id}|${product.currency}|${product.tip.min}|${product.tip.max}`;
+}
+
+function parseTipChoice(value) {
+  const parts = String(value ?? "").split("|");
+  if (parts.length !== 5 || parts[0] !== "tip") return null;
+  const [, id, currency, min, max] = parts;
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || !/^[A-Z]{3}$/.test(currency)) return null;
+  const low = Number(min);
+  const high = Number(max);
+  if (!Number.isFinite(low) || !Number.isFinite(high) || low <= 0 || high < low) return null;
+  return { id, currency, min: low, max: high };
 }
 
 function oneLine(value, max) {
@@ -59,7 +80,7 @@ function buyListingEntry(product, descriptionMax = 300, locale = "en") {
 
 // Menu entries for one product. A subscription with a yearly price gets a second entry whose value ends in ":year".
 function menuOptions(product, locale = "en") {
-  if (!isSubscription(product)) return [{ label: product.name, description: buyOptionDescription(product, locale), value: product.id }];
+  if (!isSubscription(product)) return [{ label: product.name, description: buyOptionDescription(product, locale), value: buyOptionValue(product) }];
   const yearly = perYear(product, locale);
   return [
     { label: product.name, description: perMonth(product, locale).slice(0, 100), value: product.id },
@@ -293,6 +314,8 @@ module.exports = {
   durationLabel,
   isSoldOut,
   buyOptionDescription,
+  buyOptionValue,
+  parseTipChoice,
   buyListingEntry,
   buildShop,
   purchaseStatus,

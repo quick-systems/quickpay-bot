@@ -14,6 +14,10 @@ const {
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
   MessageFlags,
+  ModalBuilder,
+  LabelBuilder,
+  TextInputBuilder,
+  TextInputStyle,
   PermissionFlagsBits,
 } = require("discord.js");
 
@@ -48,7 +52,7 @@ const { channelOverwriteBits, describeError } = require("./safety");
 const { createGrantMemory } = require("./grants");
 const { createNoticeLog } = require("./notices");
 const { RETRY_MIN_MS, botMember, createDeliveryLoop } = require("./delivery");
-const { buildShop, purchasesBody, buyerLegalNotice, subscriptionLine } = require("./format");
+const { buildShop, money, parseTipChoice, purchasesBody, buyerLegalNotice, subscriptionLine } = require("./format");
 const { discordLocalizations, localeFromDiscord, tr, trKnown } = require("./i18n");
 
 const POLL_MS = 15_000;
@@ -256,6 +260,8 @@ async function handleInteraction(interaction) {
       return await handleBuySelect(interaction);
     } else if (interaction.isButton() && interaction.customId.startsWith("qp_sub:")) {
       return await manageSubscription(interaction);
+    } else if (interaction.isModalSubmit() && interaction.customId.startsWith("qp_tip:")) {
+      return await handleTipForm(interaction);
     }
   } catch (error) {
     console.error("interaction error:", describeError(error));
@@ -367,6 +373,9 @@ async function buy(interaction) {
 }
 
 async function handleBuySelect(interaction) {
+  const tip = parseTipChoice(interaction.values[0]);
+  if (tip) return showTipForm(interaction, tip);
+
   await interaction.deferUpdate();
 
   const code = interaction.customId.slice("qp_buy:".length) || "";
@@ -383,6 +392,61 @@ async function handleBuySelect(interaction) {
     },
   });
 
+  await replyWithCheckout(interaction, data);
+}
+
+async function showTipForm(interaction, tip) {
+  const locale = await localeFor(interaction);
+  const option = interaction.component?.options?.find((entry) => entry.value === interaction.values[0]);
+  const field = (id, style, max, required) => new TextInputBuilder().setCustomId(id).setStyle(style).setMaxLength(max).setRequired(required);
+  const modal = new ModalBuilder()
+    .setCustomId(`qp_tip:${tip.id}`)
+    .setTitle(String(option?.label || tr(locale, "Shop")).slice(0, 45))
+    .addLabelComponents(
+      new LabelBuilder()
+        .setLabel(tr(locale, "Amount in {currency}", { currency: tip.currency }))
+        .setDescription(tr(locale, "From {min} to {max}", { min: money(tip.min, tip.currency), max: money(tip.max, tip.currency) }).slice(0, 100))
+        .setTextInputComponent(field("amount", TextInputStyle.Short, 12, true).setPlaceholder(money(tip.min, tip.currency).split(" ")[0])),
+      new LabelBuilder()
+        .setLabel(tr(locale, "Your name (optional)"))
+        .setDescription(tr(locale, "Shown publicly. Leave it empty to stay anonymous.").slice(0, 100))
+        .setTextInputComponent(field("name", TextInputStyle.Short, 32, false)),
+      new LabelBuilder()
+        .setLabel(tr(locale, "Message (optional)"))
+        .setDescription(tr(locale, "Shown publicly with your tip.").slice(0, 100))
+        .setTextInputComponent(field("message", TextInputStyle.Paragraph, 200, false))
+    );
+  await interaction.showModal(modal);
+}
+
+async function handleTipForm(interaction) {
+  if (interaction.isFromMessage()) await interaction.deferUpdate();
+  else await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const value = (id) => {
+    try {
+      return interaction.fields.getTextInputValue(id) ?? "";
+    } catch {
+      return "";
+    }
+  };
+  const data = await api("/api/bot/checkout", {
+    method: "POST",
+    body: {
+      guild_id: interaction.guildId,
+      product_id: interaction.customId.slice("qp_tip:".length),
+      buyer: interaction.user.tag,
+      discord_user_id: interaction.user.id,
+      amount: value("amount").trim(),
+      tip_name: value("name"),
+      tip_message: value("message"),
+    },
+  });
+
+  await replyWithCheckout(interaction, data);
+}
+
+async function replyWithCheckout(interaction, data) {
   const theme = await themes.get(interaction.guildId);
   const locale = theme.locale;
   const themed = (kind, values) => message(fromRender(renderBotMessage(kind, theme, values)));

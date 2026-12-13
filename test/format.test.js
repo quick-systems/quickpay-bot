@@ -7,6 +7,8 @@ const {
   DIVIDER,
   durationLabel,
   buyOptionDescription,
+  buyOptionValue,
+  parseTipChoice,
   buyListingEntry,
   buildShop,
   purchaseLine,
@@ -255,4 +257,17 @@ test("notice text is shown as plain text", () => {
   assert.equal(plainText("x".repeat(50), 10).length, 10);
   assert.deepEqual(noticeBlocks({ title: "# Payouts", body: "Moved." }), ["## \\# Payouts", DIVIDER, "Moved."]);
   assert.equal(noticeBlocks({ title: "", body: "x" })[0], "## quickpay");
+});
+
+test("pay what you want products show their floor and carry their range in the menu value", () => {
+  const tip = product({ id: "gprod_1", price: 10, tip: { min: 2, max: 500, suggested: [5, 10] } });
+  assert.equal(buyOptionDescription(tip), "Pay what you want, from 2.00 EUR");
+  assert.equal(buyOptionDescription({ ...tip, currency: "JPY", tip: { min: 200, max: 5000, suggested: [] } }), "Pay what you want, from 200 JPY");
+  assert.equal(buyOptionValue(tip), "tip|gprod_1|EUR|2|500");
+  assert.equal(buyOptionValue(product()), "p1");
+  assert.deepEqual(parseTipChoice("tip|gprod_1|EUR|2|500"), { id: "gprod_1", currency: "EUR", min: 2, max: 500 });
+  assert.equal(buildShop([tip]).options[0].value, "tip|gprod_1|EUR|2|500");
+  for (const value of ["p1", "tip|gprod_1|EUR|2", "tip|gprod_1|eur|2|500", "tip|gprod 1|EUR|2|500", "tip|gprod_1|EUR|9|5", "tip|gprod_1|EUR|x|5"]) {
+    assert.equal(parseTipChoice(value), null, value);
+  }
 });
