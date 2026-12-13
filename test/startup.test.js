@@ -30,7 +30,7 @@ test("the entry file starts the bot even when a loader such as ts-node --esm own
     const script = `process.argv[1] = ${JSON.stringify(ENTRY)}; require(${JSON.stringify(ENTRY)});`;
     const result = run(script, cwd);
     assert.equal(result.status, 1, result.stdout + result.stderr);
-    assert.match(result.stdout, /\[start 1\/6\] quickpay-bot \d+\.\d+\.\d+ on Node v\d+/);
+    assert.match(result.stdout, /\[start 1\/6\] quickpay-bot \d+\.\d+\.\d+ \(commit (?:[0-9a-f]{7}|unknown)\) on Node v\d+/);
     assert.match(result.stderr, /Missing required environment variables: DISCORD_TOKEN, BOT_SECRET, QUICKPAY_API_URL/);
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
