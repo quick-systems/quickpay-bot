@@ -40,6 +40,7 @@ That means a compromised bot host leaks nothing that can move money.
 |---|---|---|
 | `/buy [code]` | servers only | Private shop panel: the server's products on sale (oldest first) with description, price, stock and access length, then a Stripe payment link for the one picked. Sold out products are shown crossed out but cannot be picked. The menu holds Discord's maximum of 25 products that are not sold out. `code` is an optional discount code, case insensitive, applied to the product picked. |
 | `/purchases` | servers only | Private list of your latest 15 purchases in this server: status, role end date, any codes you received (behind a spoiler) and the seller's message. |
+| `/subscriptions` | servers only | Private list of your role subscriptions in this server (up to 6): price, status and the next payment or end date, each with a **Manage subscription** button. |
 | `/help` | servers and DMs with the bot | Explains what quickpay is and lists the commands. In a server the answer is visible to the channel. |
 | `/dashboard` | servers and DMs with the bot | Private link to the seller dashboard (`QUICKPAY_API_URL/dash`). |
 
@@ -205,6 +206,24 @@ minute, doubling up to 1 hour), also after a restart. It is dropped, with a log
 line, when the bot is no longer in the server, the role was deleted, the buyer
 left, the sale is listed for delivery again (a won dispute), another sale for
 the same buyer and role is being delivered, or after 30 days of failures.
+
+## Subscriptions
+
+A product with `kind: "subscription"` is listed with its price per month and,
+when it has one, per year; the menu then offers it twice, the yearly entry with
+the value `<id>:year`, and the checkout request carries `interval`. Its sales
+come through the normal delivery loop with a `subscription` object: the DM says
+the role stays while the subscription is active and when the next payment is
+due, and carries a **Manage subscription** button next to the receipt. A renewal
+while the buyer still holds the role arrives with `silent: true` and is
+confirmed without a DM.
+
+**Manage subscription** (custom id `qp_sub:<id>`, in the DM, the confirmation
+and `/subscriptions`) asks `/api/bot/subscriptions/portal` for a Stripe
+customer portal link, which only the member who subscribed gets, and answers
+privately with an **Open Stripe** button that works for a few minutes. It also
+works from an old DM. Revocations of subscription roles carry
+`subscription: "ended"` or `"payment_failed"`, and the DM says which.
 
 ## Role removal
 
