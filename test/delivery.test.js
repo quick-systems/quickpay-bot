@@ -290,6 +290,37 @@ test("a role ended by a lost dispute gets its own DM wording", async () => {
   }
 });
 
+test("the buyer's receipt and invoice links go only into their DM and their own confirmation", async () => {
+  const restore = quiet();
+  const w = world();
+  const receipt = "https://pay.stripe.com/receipts/payment/abc_DEF?s=ap";
+  const invoice = "https://pay.stripe.com/invoice/acct_1/test_x/pdf?s=ap";
+  const edits = [];
+  try {
+    w.pending.set("pl_r", { interaction: { editReply: async (payload) => edits.push(payload) }, at: Date.now() });
+    w.reply("/api/bot/deliveries/documents?sale_id=sale_r", { error: false, receipt_url: receipt, invoice_pdf: invoice });
+    w.list({ deliveries: [delivery("sale_r", { pay_link_id: "pl_r" })] });
+    await w.tick();
+    const lookups = w.calls.filter((call) => call.route.startsWith("/api/bot/deliveries/documents"));
+    assert.deepEqual(lookups.map((call) => call.method), ["GET"]);
+    const dm = JSON.stringify(w.dms[0].payload.components[0].toJSON());
+    assert.ok(dm.includes(receipt) && dm.includes(invoice));
+    assert.match(dm, /"label":"Receipt"/);
+    assert.match(dm, /"label":"Invoice \(PDF\)"/);
+    assert.equal(edits.length, 1);
+    assert.ok(JSON.stringify(edits[0].components[0].toJSON()).includes(receipt));
+
+    w.reply("/api/bot/deliveries/documents?sale_id=sale_n", { error: true, status: 404, message: "Not found" });
+    w.list({ deliveries: [delivery("sale_n")] });
+    await w.tick();
+    const plain = JSON.stringify(w.dms[1].payload.components[0].toJSON());
+    assert.doesNotMatch(plain, /stripe\.com/, "an older quickpay without the route just means no links");
+  } finally {
+    restore();
+    w.close();
+  }
+});
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 for (const [label, failure, restart] of [

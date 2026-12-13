@@ -71,10 +71,12 @@ function revocationReason(r) {
 
 const LOST_LINE = "-# Lost this message? Run /purchases in the server to see it again.";
 
-function themedDelivery(theme, product, blocks) {
+function themedDelivery(theme, product, blocks, documents = null) {
   const extra = blocks.slice(3).filter((block) => block !== LOST_LINE).map((block) => (block === DIVIDER ? "divider" : block));
-  return renderBotMessage("delivery", theme, { product, extra, showFooter: blocks.includes(LOST_LINE) });
+  return renderBotMessage("delivery", theme, { product, extra, showFooter: blocks.includes(LOST_LINE), documents });
 }
+
+const documentUrl = (value) => (typeof value === "string" && value ? value : null);
 
 function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue = createRemovalQueue(null), themes = null }) {
   const themeFor = async (guildId) => (themes && guildId ? themes.get(guildId).catch(() => DEFAULT_BOT_THEME) : DEFAULT_BOT_THEME);
@@ -205,6 +207,14 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
     return { guild, alreadyHad, added };
   }
 
+  // The buyer's receipt and invoice links. Only ever shown in their DM or ephemeral reply; any failure means no links.
+  async function purchaseDocuments(saleId) {
+    const res = await api(`/api/bot/deliveries/documents?sale_id=${encodeURIComponent(saleId)}`);
+    if (!res || res.error) return null;
+    const documents = { receiptUrl: documentUrl(res.receipt_url), invoicePdf: documentUrl(res.invoice_pdf) };
+    return documents.receiptUrl || documents.invoicePdf ? documents : null;
+  }
+
   async function reportDeliveryFailure(d, reason, { transient = false } = {}) {
     console.error(`sale ${d.sale_id} not delivered: ${reason}`);
     const res = await api("/api/bot/deliveries/failed", {
@@ -272,6 +282,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
     if (d.grant_role_id && !guild) guild = await fetchGuild(d.guild_id).catch(() => null);
 
     const deliveryTheme = await themeFor(d.guild_id);
+    const documents = await purchaseDocuments(d.sale_id).catch(() => null);
     const blocks = deliveryBlocks({
       locale: deliveryTheme.locale,
       product: d.product,
@@ -284,7 +295,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
 
     let dmSent = false;
     try {
-      dmSent = await sendDm(d.discord_user_id, message(fromRender(themedDelivery(deliveryTheme, d.product, blocks))));
+      dmSent = await sendDm(d.discord_user_id, message(fromRender(themedDelivery(deliveryTheme, d.product, blocks, documents))));
     } catch (error) {
       console.error(`DM failed for sale ${d.sale_id}:`, error?.message || error);
     }
@@ -296,7 +307,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
       pendingInteractions.delete(key);
       const completeTheme = await themeFor(d.guild_id);
       pending.interaction
-        .editReply(message(fromRender(renderBotMessage("complete", completeTheme, { product: d.product, dmSent }))))
+        .editReply(message(fromRender(renderBotMessage("complete", completeTheme, { product: d.product, dmSent, documents }))))
         .catch(() => {});
     }
     return done;

@@ -272,6 +272,27 @@ function fit(blocks) {
   return out;
 }
 
+function stripeDocument(value) {
+  if (typeof value !== "string" || value.length > 1000) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && (url.hostname === "stripe.com" || url.hostname.endsWith(".stripe.com")) ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+// The buyer's own receipt and invoice links, only ever rendered into a DM or an ephemeral reply.
+function documentBlocks(theme, documents, locale) {
+  if (!isPlain(documents)) return [];
+  const receipt = stripeDocument(documents.receiptUrl);
+  const invoice = stripeDocument(documents.invoicePdf);
+  const links = [];
+  if (receipt) links.push({ type: "link", text: tr(locale, "Your receipt for this payment."), label: tr(locale, "Receipt"), url: receipt, emoji: null });
+  if (invoice) links.push({ type: "link", text: tr(locale, "Your invoice for this payment."), label: tr(locale, "Invoice (PDF)"), url: invoice, emoji: null });
+  return links.length ? [separator(theme), ...links] : [];
+}
+
 function renderBotMessage(kind, input, data = {}, now = Date.now()) {
   const locale = botLocale(data.locale ?? (input && typeof input === "object" ? input.locale : undefined));
   const theme = storedBotTheme(input) || copy(DEFAULT_BOT_THEME);
@@ -306,6 +327,7 @@ function renderBotMessage(kind, input, data = {}, now = Date.now()) {
     accent = color("success");
     const body = data.dmSent === false ? tr(locale, "**{product}** is yours. Your DMs are closed, so run `/purchases` to see the details.", { product: data.product }) : text("completeBody", { product: data.product });
     blocks.push(header(theme, text("completeTitle"), "", false), separator(theme), { type: "text", text: body });
+    blocks.push(...documentBlocks(theme, data.documents, locale));
   } else if (kind === "delivery") {
     accent = color("success");
     blocks.push(header(theme, text("deliveryTitle"), "", true), separator(theme), { type: "text", text: text("deliveryBody", { product: data.product }) });
@@ -313,6 +335,7 @@ function renderBotMessage(kind, input, data = {}, now = Date.now()) {
       if (extra === "divider") blocks.push(separator(theme));
       else if (typeof extra === "string") blocks.push({ type: "text", text: extra });
     }
+    blocks.push(...documentBlocks(theme, data.documents, locale));
     if (data.showFooter) blocks.push({ type: "text", text: `-# ${text("deliveryFooter")}` });
   } else if (kind === "purchases") {
     accent = color("purchases");
