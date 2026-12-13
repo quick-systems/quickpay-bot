@@ -28,7 +28,15 @@ function isSoldOut(product) {
   return product.stock === 0;
 }
 
+const isSubscription = (product) => product?.kind === "subscription";
+
+const perMonth = (product, locale) => tr(locale, "{price} / month", { price: money(product.price, product.currency) });
+
+const perYear = (product, locale) =>
+  typeof product.yearly_price === "number" ? tr(locale, "{price} / year", { price: money(product.yearly_price, product.currency) }) : null;
+
 function buyOptionDescription(product, locale = "en") {
+  if (isSubscription(product)) return [perMonth(product, locale), perYear(product, locale)].filter(Boolean).join(" · ").slice(0, 100);
   const parts = [money(product.price, product.currency)];
   if (typeof product.stock === "number") parts.push(tr(locale, "{count} left", { count: product.stock }));
   const duration = product.grants_role ? durationLabel(product.role_duration_days, locale) : null;
@@ -49,10 +57,27 @@ function buyListingEntry(product, descriptionMax = 300, locale = "en") {
   return description ? `${head}\n-# ${description}` : head;
 }
 
+// Menu entries for one product. A subscription with a yearly price gets a second entry whose value ends in ":year".
+function menuOptions(product, locale = "en") {
+  if (!isSubscription(product)) return [{ label: product.name, description: buyOptionDescription(product, locale), value: product.id }];
+  const yearly = perYear(product, locale);
+  return [
+    { label: product.name, description: perMonth(product, locale).slice(0, 100), value: product.id },
+    ...(yearly ? [{ label: product.name, description: yearly.slice(0, 100), value: `${product.id}:year` }] : []),
+  ];
+}
+
 function buildShop(products, { maxOptions = MAX_MENU_OPTIONS, budget = SHOP_BUDGET, locale = "en" } = {}) {
   const list = Array.isArray(products) ? products : [];
   const buyable = list.filter((p) => !isSoldOut(p));
-  const selectable = buyable.slice(0, maxOptions);
+  const selectable = [];
+  const options = [];
+  for (const product of buyable) {
+    const entries = menuOptions(product, locale);
+    if (options.length + entries.length > maxOptions) break;
+    selectable.push(product);
+    options.push(...entries);
+  }
   const shownIds = new Set(selectable.map((p) => p.id));
   const listed = list.filter((p) => shownIds.has(p.id) || isSoldOut(p));
 
@@ -75,6 +100,7 @@ function buildShop(products, { maxOptions = MAX_MENU_OPTIONS, budget = SHOP_BUDG
 
   return {
     selectable,
+    options,
     listing,
     hiddenCount: hidden,
     overflow: buyable.length - selectable.length,
@@ -105,7 +131,8 @@ function purchaseLine(purchase, now = Date.now(), locale = "en") {
     (created ? ` · <t:${created}:d>` : "");
 
   const details = [purchaseStatus(purchase, locale)];
-  if (purchase.grants_role && !isReversed(purchase) && purchase.delivered) {
+  if (purchase.subscription) details.push(tr(locale, "Subscription"));
+  else if (purchase.grants_role && !isReversed(purchase) && purchase.delivered) {
     const expires = unix(purchase.role_expires_at);
     if (purchase.role_removed || (expires && expires * 1000 <= now)) details.push(tr(locale, "Role ended"));
     else if (expires) details.push(tr(locale, "Role ends {time}", { time: `<t:${expires}:R>` }));
@@ -139,13 +166,16 @@ function purchasesBody(purchases, { budget = PURCHASES_BUDGET, now = Date.now(),
   return { body, shown };
 }
 
-function deliveryBlocks({ product, serverName, grantsRole, roleExpiresAt, code, message, locale = "en" }) {
+function deliveryBlocks({ product, serverName, grantsRole, roleExpiresAt, code, message, subscription = null, locale = "en" }) {
   const blocks = [`## ${tr(locale, "Purchase complete")}`, DIVIDER, tr(locale, "Thanks for your support. **{product}** is now yours.", { product })];
 
   if (grantsRole) {
     const lines = [tr(locale, "-# Your role has been added in **{server}**.", { server: serverName ?? tr(locale, "the server") })];
-    const until = unix(roleExpiresAt);
-    if (until) lines.push(tr(locale, "-# It lasts until {date}.", { date: `<t:${until}:D>` }));
+    const until = unix(subscription ? subscription.renews_at : roleExpiresAt);
+    if (subscription) {
+      lines.push(tr(locale, "-# Your role stays while your subscription is active."));
+      if (until) lines.push(tr(locale, "-# Next payment on {date}.", { date: `<t:${until}:D>` }));
+    } else if (until) lines.push(tr(locale, "-# It lasts until {date}.", { date: `<t:${until}:D>` }));
     blocks.push(lines.join("\n"));
   }
   if (code) blocks.push(DIVIDER, `### ${tr(locale, "Your code")}\n\`\`\`\n${code}\n\`\`\``);
@@ -155,7 +185,7 @@ function deliveryBlocks({ product, serverName, grantsRole, roleExpiresAt, code, 
   return blocks;
 }
 
-function revocationBlocks({ product, serverName, refunded, disputeLost = false, locale = "en" }) {
+function revocationBlocks({ product, serverName, refunded, disputeLost = false, subscription = null, locale = "en" }) {
   const values = { product, server: serverName };
   if (disputeLost) {
     return [
@@ -171,12 +201,44 @@ function revocationBlocks({ product, serverName, refunded, disputeLost = false, 
       tr(locale, "Your **{product}** purchase in **{server}** was refunded, so the role was removed.", values),
     ];
   }
+  if (subscription === "payment_failed") {
+    return [
+      `## ${tr(locale, "Payment did not go through")}`,
+      DIVIDER,
+      tr(locale, "The payment for your **{product}** subscription in **{server}** did not go through, so the role was removed.", values),
+      tr(locale, "-# Update your payment method with /subscriptions to get it back."),
+    ];
+  }
+  if (subscription === "ended") {
+    return [
+      `## ${tr(locale, "Subscription ended")}`,
+      DIVIDER,
+      tr(locale, "Your **{product}** subscription in **{server}** has ended, so the role was removed.", values),
+      tr(locale, "-# Run /buy in the server to subscribe again."),
+    ];
+  }
   return [
     `## ${tr(locale, "Access ended")}`,
     DIVIDER,
     tr(locale, "Your **{product}** access in **{server}** has ended.", values),
     tr(locale, "-# Run /buy in the server to get it again."),
   ];
+}
+
+const SUBSCRIPTION_PROBLEMS = new Set(["past_due", "unpaid", "incomplete"]);
+
+function subscriptionLine(subscription, locale = "en") {
+  const price =
+    subscription.interval === "year"
+      ? tr(locale, "{price} / year", { price: money(subscription.amount, subscription.currency) })
+      : tr(locale, "{price} / month", { price: money(subscription.amount, subscription.currency) });
+  const date = unix(subscription.current_period_end);
+  let status;
+  if (SUBSCRIPTION_PROBLEMS.has(subscription.state)) status = tr(locale, "Payment failed");
+  else if (subscription.state === "ended" || subscription.state === "paused") status = tr(locale, "Ended");
+  else if (subscription.state === "canceling") status = [tr(locale, "Active"), date ? tr(locale, "Ends {date}", { date: `<t:${date}:D>` }) : null].filter(Boolean).join(" · ");
+  else status = [tr(locale, "Active"), date ? tr(locale, "Renews {date}", { date: `<t:${date}:D>` }) : null].filter(Boolean).join(" · ");
+  return `**${subscription.product}** · \`${price}\`\n-# ${status}`;
 }
 
 const NOTICE_TITLE_MAX = 100;
@@ -238,6 +300,8 @@ module.exports = {
   purchasesBody,
   deliveryBlocks,
   revocationBlocks,
+  menuOptions,
+  subscriptionLine,
   plainText,
   noticeBlocks,
   buyerLegalNotice,

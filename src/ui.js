@@ -45,6 +45,11 @@ function linkSection(body, { label, url, emoji = null }) {
   return new SectionBuilder().addTextDisplayComponents(text(body)).setButtonAccessory(button);
 }
 
+function actionSection(body, { label, customId }) {
+  const button = new ButtonBuilder().setStyle(ButtonStyle.Secondary).setLabel(label).setCustomId(customId);
+  return new SectionBuilder().addTextDisplayComponents(text(body)).setButtonAccessory(button);
+}
+
 function row(component) {
   return new ActionRowBuilder().addComponents(component);
 }
@@ -87,6 +92,7 @@ function fromRender(rendered, { menu = null } = {}) {
     else if (block.type === "section") {
       blocks.push(new SectionBuilder().addTextDisplayComponents(text(block.text)).setThumbnailAccessory(new ThumbnailBuilder().setURL(block.thumbnail)));
     } else if (block.type === "link") blocks.push(linkSection(block.text, { label: block.label, url: block.url, emoji: block.emoji }));
+    else if (block.type === "action") blocks.push(actionSection(block.text, { label: block.label, customId: block.customId }));
     else if (block.type === "select" && menu) blocks.push(row(menu.setPlaceholder(block.placeholder)));
   }
   return panel(blocks, { color: rendered.color });
@@ -106,6 +112,7 @@ module.exports = {
   divider,
   gap,
   linkSection,
+  actionSection,
   row,
   panel,
   message,

@@ -66,7 +66,9 @@ function buyerKey(userId) {
 
 function revocationReason(r) {
   if (r.dispute_lost) return "dispute lost";
-  return r.refunded ? "refunded" : "expired";
+  if (r.refunded) return "refunded";
+  if (r.subscription === "payment_failed") return "subscription payment failed";
+  return r.subscription === "ended" ? "subscription ended" : "expired";
 }
 
 const LOST_LINE = "-# Lost this message? Run /purchases in the server to see it again.";
@@ -77,6 +79,14 @@ function themedDelivery(theme, product, blocks, documents = null) {
 }
 
 const documentUrl = (value) => (typeof value === "string" && value ? value : null);
+
+const subscriptionOf = (d) => (d?.subscription && typeof d.subscription.id === "string" ? d.subscription : null);
+
+// A subscription purchase also gets a button that opens the buyer's Stripe customer portal.
+function withManage(documents, subscription) {
+  if (!subscription) return documents;
+  return { ...(documents ?? {}), subscriptionId: subscription.id };
+}
 
 function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue = createRemovalQueue(null), themes = null }) {
   const themeFor = async (guildId) => (themes && guildId ? themes.get(guildId).catch(() => DEFAULT_BOT_THEME) : DEFAULT_BOT_THEME);
@@ -277,12 +287,17 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
       console.warn(`sale ${d.sale_id} was delivered before but is now held: ${done.message}. Nothing was sent.`);
       return done;
     }
+    if (d.silent === true) {
+      console.log(`sale ${d.sale_id} renewed a subscription whose role is still held; no DM sent`);
+      return done;
+    }
 
     let guild = knownGuild;
     if (d.grant_role_id && !guild) guild = await fetchGuild(d.guild_id).catch(() => null);
 
     const deliveryTheme = await themeFor(d.guild_id);
-    const documents = await purchaseDocuments(d.sale_id).catch(() => null);
+    const subscription = subscriptionOf(d);
+    const documents = withManage(await purchaseDocuments(d.sale_id).catch(() => null), subscription);
     const blocks = deliveryBlocks({
       locale: deliveryTheme.locale,
       product: d.product,
@@ -291,6 +306,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
       roleExpiresAt: done.role_expires_at,
       code: d.delivery_code,
       message: d.delivery_message,
+      subscription,
     });
 
     let dmSent = false;
@@ -450,6 +466,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
       serverName: guild.name,
       refunded: r.refunded,
       disputeLost: r.dispute_lost === true,
+      subscription: typeof r.subscription === "string" ? r.subscription : null,
     });
     await sendDm(r.discord_user_id, message(toPanel(blocks))).catch(() => false);
   }

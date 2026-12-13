@@ -42,18 +42,19 @@ const { createLifecycle } = require("./lifecycle");
 const { startHealthServer } = require("./health");
 const { createRemovalQueue } = require("./removals");
 const { divider, ephemeral, errorPanel, fromRender, linkSection, message, panel } = require("./ui");
-const { renderBotMessage } = require("./theme");
+const { manageBlock, renderBotMessage } = require("./theme");
 const { createThemeCache } = require("./theme-cache");
 const { channelOverwriteBits, describeError } = require("./safety");
 const { createGrantMemory } = require("./grants");
 const { createNoticeLog } = require("./notices");
 const { RETRY_MIN_MS, botMember, createDeliveryLoop } = require("./delivery");
-const { buildShop, buyOptionDescription, purchasesBody, buyerLegalNotice } = require("./format");
+const { buildShop, purchasesBody, buyerLegalNotice, subscriptionLine } = require("./format");
 const { discordLocalizations, localeFromDiscord, tr, trKnown } = require("./i18n");
 
 const POLL_MS = 15_000;
 const ROLE_SYNC_DEBOUNCE_MS = 5_000;
 const ROLE_SYNC_STAGGER_MS = 1_000;
+const SUBSCRIPTIONS_SHOWN = 6;
 
 const commands = [
   new SlashCommandBuilder()
@@ -72,6 +73,11 @@ const commands = [
     .setName("purchases")
     .setDescription("See what you bought in this server")
     .setDescriptionLocalizations(discordLocalizations("See what you bought in this server"))
+    .setContexts(InteractionContextType.Guild),
+  new SlashCommandBuilder()
+    .setName("subscriptions")
+    .setDescription("See and manage your subscriptions in this server")
+    .setDescriptionLocalizations(discordLocalizations("See and manage your subscriptions in this server"))
     .setContexts(InteractionContextType.Guild),
   new SlashCommandBuilder()
     .setName("help")
@@ -245,8 +251,11 @@ async function handleInteraction(interaction) {
       if (interaction.commandName === "dashboard") return await dashboard(interaction);
       if (interaction.commandName === "buy") return await buy(interaction);
       if (interaction.commandName === "purchases") return await purchases(interaction);
+      if (interaction.commandName === "subscriptions") return await subscriptions(interaction);
     } else if (interaction.isStringSelectMenu() && interaction.customId.startsWith("qp_buy")) {
       return await handleBuySelect(interaction);
+    } else if (interaction.isButton() && interaction.customId.startsWith("qp_sub:")) {
+      return await manageSubscription(interaction);
     }
   } catch (error) {
     console.error("interaction error:", describeError(error));
@@ -273,6 +282,7 @@ async function help(interaction) {
         `### ${tr(locale, "Commands")}\n` +
           `**\`/buy\`**: ${tr(locale, "browse and buy what this server sells")}\n` +
           `**\`/purchases\`**: ${tr(locale, "see what you bought here, including your codes")}\n` +
+          `**\`/subscriptions\`**: ${tr(locale, "see and manage your subscriptions")}\n` +
           `**\`/dashboard\`**: ${tr(locale, "manage your products, codes and payouts")}`,
         divider(),
         tr(locale, "-# Free to start, with a small fee per sale. Pro lowers the fee and Network removes it."),
@@ -333,15 +343,15 @@ async function buy(interaction) {
 
   const shop = buildShop(data.products, { locale });
 
-  const menu = shop.selectable.length
+  const menu = shop.options.length
     ? new StringSelectMenuBuilder()
         .setCustomId(`qp_buy:${code}`)
         .addOptions(
-          shop.selectable.map((p) =>
+          shop.options.map((option) =>
             new StringSelectMenuOptionBuilder()
-              .setLabel(p.name.slice(0, 100))
-              .setDescription(buyOptionDescription(p, locale))
-              .setValue(p.id)
+              .setLabel(option.label.slice(0, 100))
+              .setDescription(option.description)
+              .setValue(option.value)
           )
         )
     : null;
@@ -360,12 +370,13 @@ async function handleBuySelect(interaction) {
   await interaction.deferUpdate();
 
   const code = interaction.customId.slice("qp_buy:".length) || "";
-  const productId = interaction.values[0];
+  const [productId, interval] = String(interaction.values[0] ?? "").split(":");
   const data = await api("/api/bot/checkout", {
     method: "POST",
     body: {
       guild_id: interaction.guildId,
       product_id: productId,
+      interval: interval === "year" ? "year" : "month",
       buyer: interaction.user.tag,
       discord_user_id: interaction.user.id,
       code,
@@ -418,6 +429,63 @@ async function purchases(interaction) {
         shown >= 15 || shown < data.purchases.length
           ? tr(locale, "-# Showing your latest {count} purchases in this server.", { count: shown })
           : null,
+    })
+  );
+}
+
+async function subscriptions(interaction) {
+  if (!interaction.inGuild()) {
+    const locale = localeFromDiscord(interaction.locale);
+    return interaction.reply(ephemeral(errorPanel(tr(locale, "Run `/subscriptions` inside a server."), tr(locale, "Something went wrong"))));
+  }
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const query = `guild_id=${encodeURIComponent(interaction.guildId)}&user_id=${encodeURIComponent(interaction.user.id)}`;
+  const data = await api(`/api/bot/subscriptions?${query}`);
+  const theme = await themes.get(interaction.guildId);
+  const locale = theme.locale;
+  const themed = (kind, values) => message(fromRender(renderBotMessage(kind, theme, values)));
+  if (data.error || !Array.isArray(data.subscriptions)) {
+    return interaction.editReply(themed("error", { body: tr(locale, "Couldn't load your subscriptions. Try again in a moment.") }));
+  }
+
+  const title = tr(locale, "Your subscriptions");
+  if (!data.subscriptions.length) {
+    return interaction.editReply(themed("info", { title, lines: [tr(locale, "You have no subscriptions in this server. Use /buy to see what is on sale.")] }));
+  }
+  const lines = [];
+  for (const subscription of data.subscriptions.slice(0, SUBSCRIPTIONS_SHOWN)) {
+    if (lines.length) lines.push("divider");
+    const text = subscriptionLine(subscription, locale);
+    const manage = subscription.manageable ? manageBlock(subscription.id, locale) : null;
+    lines.push(manage ? { ...manage, text } : text);
+  }
+  await interaction.editReply(themed("info", { title, lines }));
+}
+
+async function manageSubscription(interaction) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const data = await api("/api/bot/subscriptions/portal", {
+    method: "POST",
+    body: { subscription_id: interaction.customId.slice("qp_sub:".length), discord_user_id: interaction.user.id },
+  });
+  const guildId = interaction.guildId ?? (typeof data.guild_id === "string" ? data.guild_id : null);
+  const theme = guildId ? await themes.get(guildId).catch(() => null) : null;
+  const locale = theme?.locale ?? localeFromDiscord(interaction.locale);
+  const themed = (kind, values) => message(fromRender(renderBotMessage(kind, theme ?? { locale }, { locale, ...values })));
+  if (data.error || typeof data.url !== "string") {
+    const expected = [404, 429].includes(data.status) && data.message;
+    return interaction.editReply(
+      themed("error", { body: expected ? trKnown(locale, data.message) : tr(locale, "Couldn't open the subscription settings. Try again in a moment.") })
+    );
+  }
+  await interaction.editReply(
+    themed("info", {
+      title: tr(locale, "Manage subscription"),
+      lines: [
+        { type: "link", text: tr(locale, "Change your payment method, see invoices or cancel."), label: tr(locale, "Open Stripe"), url: data.url },
+        tr(locale, "-# This link works for a few minutes."),
+      ],
     })
   );
 }
