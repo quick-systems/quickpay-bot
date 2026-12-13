@@ -136,12 +136,21 @@ seconds the bot asks for paid but undelivered sales and hands them out:
 2. Tell the backend the sale is delivered. For a timed role the reply carries
    the date the role ends.
 3. DM the buyer: what they bought, the role and its end date, their code and
-   the seller's message. Closed DMs do not block delivery; the buyer can run
-   `/purchases` to see it all.
+   the seller's message, with a **Receipt** button for the Stripe receipt and,
+   when the seller issues invoices, an **Invoice (PDF)** button. The links come
+   from `/api/bot/deliveries/documents` right after step 2; if quickpay or
+   Stripe does not answer, the DM goes out without them. Closed DMs do not
+   block delivery; the buyer can run `/purchases` to see it all.
 4. Flip their original ephemeral checkout message to *"Payment complete"* if
-   the interaction token is still alive (roughly 15 minutes). This also works
+   the interaction token is still alive (roughly 15 minutes), with the same
+   receipt and invoice buttons. This also works
    after the message was changed to *"Payment canceled"*, because a canceled
    link can still be paid; only an expired link lets go of the message.
+
+Receipt and invoice links are only ever sent to the buyer, in their DM and in
+the ephemeral reply only they can see, never in a channel. Anyone holding such
+a link can open the document, and the invoice carries the buyer's billing
+details.
 
 A role grant is idempotent but a DM is not. The DM is only sent after the
 backend confirms step 2, and a sale whose role was granted but not yet
@@ -276,6 +285,12 @@ Put `DISCORD_TOKEN`, `BOT_SECRET` and `QUICKPAY_API_URL` in `/home/container/.en
 the bot reads `data/grants.json` and `data/notices.json` from it and creates any
 missing state file (`grants.json`, `notices.json`, `removals.json`) on start,
 without touching files that exist.
+
+To update, Stop the server, wait for `stopped, exit code 0` and Start it again
+(Restart does the same). With `AUTO_UPDATE` at `1` in a git clone, the egg runs
+`git pull` and `npm install` before every start, so that start runs the newest
+`main`. Without it, pull first (`git pull` in the server folder) and then
+restart.
 
 A healthy start prints six numbered lines, the last one
 `[start 6/6] Logged in as <bot>`. A configuration problem, a held lock or a
@@ -603,7 +618,9 @@ The order matters:
    and only the new bot works through the revocation and notice queues.
 
 Running a new bot against an old website breaks `/purchases`, role sync and
-failure reports, since those endpoints do not exist there yet.
+failure reports, since those endpoints do not exist there yet. Receipt and
+invoice buttons simply stay away until the website has
+`/api/bot/deliveries/documents`.
 
 ## The quick systems family
 
