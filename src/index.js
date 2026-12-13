@@ -258,7 +258,7 @@ async function help(interaction) {
           `**\`/purchases\`**: ${tr(locale, "see what you bought here, including your codes")}\n` +
           `**\`/dashboard\`**: ${tr(locale, "manage your products, codes and payouts")}`,
         divider(),
-        tr(locale, "-# Free to start, with a small fee per sale. Pro removes the fee entirely."),
+        tr(locale, "-# Free to start, with a small fee per sale. Pro lowers the fee and Network removes it."),
       ])
     )
   );
