@@ -282,6 +282,19 @@ function stripeDocument(value) {
   }
 }
 
+const SUBSCRIPTION_ID = /^[A-Za-z0-9_]{1,64}$/;
+
+// A button that opens the buyer's Stripe customer portal through the bot, so it works from an old DM too.
+function manageBlock(subscriptionId, locale) {
+  if (typeof subscriptionId !== "string" || !SUBSCRIPTION_ID.test(subscriptionId)) return null;
+  return {
+    type: "action",
+    text: tr(locale, "Change your payment method, see invoices or cancel."),
+    label: tr(locale, "Manage subscription"),
+    customId: `qp_sub:${subscriptionId}`,
+  };
+}
+
 // The buyer's own receipt and invoice links, only ever rendered into a DM or an ephemeral reply.
 function documentBlocks(theme, documents, locale) {
   if (!isPlain(documents)) return [];
@@ -290,6 +303,8 @@ function documentBlocks(theme, documents, locale) {
   const links = [];
   if (receipt) links.push({ type: "link", text: tr(locale, "Your receipt for this payment."), label: tr(locale, "Receipt"), url: receipt, emoji: null });
   if (invoice) links.push({ type: "link", text: tr(locale, "Your invoice for this payment."), label: tr(locale, "Invoice (PDF)"), url: invoice, emoji: null });
+  const manage = manageBlock(documents.subscriptionId, locale);
+  if (manage) links.push(manage);
   return links.length ? [separator(theme), ...links] : [];
 }
 
@@ -359,6 +374,7 @@ function renderBotMessage(kind, input, data = {}, now = Date.now()) {
     for (const line of Array.isArray(data.lines) ? data.lines : []) {
       if (line === "divider") blocks.push(separator(theme));
       else if (line && typeof line === "object" && line.type === "link") blocks.push({ type: "link", text: line.text, label: line.label, url: line.url, emoji: null });
+      else if (line && typeof line === "object" && line.type === "action") blocks.push(line);
       else if (typeof line === "string") blocks.push({ type: "text", text: line });
     }
   } else {
@@ -402,6 +418,7 @@ module.exports = {
   storedBotTheme,
   botText,
   colorNumber,
+  manageBlock,
   renderBotMessage,
   publicBotTheme,
   sanitizeBotVariants,
