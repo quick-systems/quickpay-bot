@@ -20,6 +20,23 @@ const {
 const { ConfigError, ROOT, loadConfig } = require("./config");
 
 const VERSION = require("../package.json").version;
+
+// Shown at start so the host console proves which commit the auto-update pulled.
+function gitCommit() {
+  try {
+    const gitDir = path.join(__dirname, "..", ".git");
+    const head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
+    if (!head.startsWith("ref: ")) return head.slice(0, 7);
+    const ref = head.slice(5);
+    const loose = path.join(gitDir, ref);
+    if (fs.existsSync(loose)) return fs.readFileSync(loose, "utf8").trim().slice(0, 7);
+    const packed = fs.readFileSync(path.join(gitDir, "packed-refs"), "utf8");
+    const line = packed.split("\n").find((entry) => entry.endsWith(` ${ref}`));
+    return line ? line.slice(0, 7) : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
 const { LockError, acquireLock } = require("./lock");
 const { createLifecycle } = require("./lifecycle");
 const { startHealthServer } = require("./health");
@@ -448,7 +465,7 @@ async function start({
   register = registerCommands,
   apiOverride = null,
 } = {}) {
-  console.log(`[start 1/6] quickpay-bot ${VERSION} on Node ${process.version}, pid ${process.pid}, working directory ${process.cwd()}`);
+  console.log(`[start 1/6] quickpay-bot ${VERSION} (commit ${gitCommit()}) on Node ${process.version}, pid ${process.pid}, working directory ${process.cwd()}`);
   let config;
   try {
     config = loadConfig(env);
