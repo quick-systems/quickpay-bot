@@ -648,7 +648,7 @@ invoice buttons simply stay away until the website has
 | [**quickpay**](https://github.com/quick-systems/quickpay) | Payments for Discord servers and websites. This bot's backend. |
 | [**quickpay-bot**](https://github.com/quick-systems/quickpay-bot) | This repo. |
 | [**quickshop**](https://github.com/quick-systems/quickshop) | A ready made storefront for Minecraft servers, on the same Stripe Connect plumbing. |
-| [**minecraft-plugin**](https://github.com/quick-systems/minecraft-plugin) | The Spigot plugin that delivers paid quickshop orders in game. |
+| [**minecraft-plugin**](https://github.com/quick-systems/minecraft-plugin) | The plugin for Spigot, Paper, Folia and Velocity that delivers paid quickshop orders in game. |
 | [**quickshop-themes**](https://github.com/quick-systems/quickshop-themes) | Community CSS themes for quickshop storefronts. |
 
 ## License
