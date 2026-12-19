@@ -38,17 +38,19 @@ That means a compromised bot host leaks nothing that can move money.
 
 | Command | Where | Does |
 |---|---|---|
-| `/buy [code]` | servers only | Private shop panel: the server's products on sale (oldest first) with description, price, stock and access length, then a Stripe payment link for the one picked. Sold out products are shown crossed out but cannot be picked. The menu holds Discord's maximum of 25 products that are not sold out. `code` is an optional discount code, case insensitive, applied to the product picked. A pay what you want product shows "Pay what you want, from <minimum>" and opens a form for the amount, an optional public name and a message (at most 200 characters, no links) before the payment link; discount codes do not apply to it. |
+| `/buy [code]` | servers only | Private shop panel: the server's products on sale (oldest first) with description, price, stock and access length, then a Stripe payment link for the one picked. Sold out products are shown crossed out but cannot be picked. The menu holds Discord's maximum of 25 entries for products that are not sold out (a subscription with a yearly price takes two). `code` is an optional discount code, case insensitive, applied to the product picked. A pay what you want product shows "Pay what you want, from <minimum>" and opens a form for the amount (between the seller's minimum and maximum), an optional public name (at most 32 characters) and an optional public message (at most 200 characters), with no links in either, before the payment link; discount codes do not apply to it. |
 | `/purchases` | servers only | Private list of your latest 15 purchases in this server: status, role end date, any codes you received (behind a spoiler) and the seller's message. |
 | `/subscriptions` | servers only | Private list of your role subscriptions in this server (up to 6): price, status and the next payment or end date, each with a **Manage subscription** button. |
-| `/help` | servers and DMs with the bot | Explains what quickpay is and lists the commands. In a server the answer is visible to the channel. |
+| `/help` | servers and DMs with the bot | Explains what quickpay is, lists the commands and names the plans (Free, Pro and Network). In a server the answer is visible to the channel. |
 | `/dashboard` | servers and DMs with the bot | Private link to the seller dashboard (`QUICKPAY_API_URL/dash`). |
 
 If the server's shop is not ready (no seller linked, Stripe not connected or not
 finished), `/buy` says which one it is. quickpay limits a member to 5 checkouts
 a minute per server. Reopening `/buy` for the same product and code reuses the
 open payment link, which stays valid for 24 hours (31 minutes for products with
-unique codes or a buyer limit).
+unique codes or a buyer limit). When quickpay sends links to its terms and
+privacy policy, the payment link panel ends with a short note that the buyer
+is buying from the server's seller and quickpay runs the checkout.
 
 The bot also syncs join and leave events to the backend, so the dashboard always
 knows which servers it is in.
@@ -70,14 +72,16 @@ quickpay repo) and a quickpay test fails while they differ.
 
 ## Role sync
 
-The dashboard's role picker is fed by the bot. It posts every role in a server
-(id, name, color, position, managed flag, permission bitfield) plus the position
-of its own highest role:
+The dashboard's role picker is fed by the bot. It posts the server name and
+every role in it (id, name, color, position, managed flag, permission bitfield
+and the permissions the role is allowed in channel overwrites) plus the
+position of its own highest role:
 
 - once per server on startup, one server per second,
 - when it joins a server,
-- a few seconds after any role is created, edited, moved or deleted (debounced
-  per server, so dragging roles around sends one update).
+- a few seconds after any role or channel is created, edited, moved or deleted,
+  or the bot's own roles change (debounced per server, so dragging roles around
+  sends one update).
 
 The backend uses this to flag roles the bot cannot sell before a seller picks
 them.
@@ -115,8 +119,10 @@ refuses, and reports the reason to the dashboard, when:
 - it carries any staff permission (Administrator, Manage Server, Manage Roles,
   Ban Members, Timeout Members and the rest of the list in
   [`src/safety.js`](src/safety.js), the same list the website uses),
+- a channel's permission overwrite allows it any of those staff permissions,
 - the bot lacks **Manage Roles**,
-- the role sits at or above the bot's highest role.
+- the role sits at or above the bot's highest role, or the bot cannot read
+  where its own role sits.
 
 A permission bitfield it cannot read is treated as dangerous.
 
@@ -492,7 +498,7 @@ Rolling deployments, blue/green deployments and more than one replica are
 A healthy start logs, in this order:
 
 ```
-[start 1/6] quickpay-bot 2.0.0 on Node v22..., pid 7, working directory /app
+[start 1/6] quickpay-bot 2.0.0 (commit 1a2b3c4) on Node v22..., pid 7, working directory /app
 [start 2/6] configuration ok, quickpay API https://quickpay.kotelek.dev, data directory /app/data
 [start 3/6] single instance lock /app/data/bot.lock held by pid 7 on 3f2a...
 [start 4/6] state ready: /app/data/grants.json, /app/data/notices.json, /app/data/removals.json
@@ -501,10 +507,13 @@ health check listening on 0.0.0.0:8080/health
 gateway shard 0 ready
 [start 6/6] Logged in as quickpay#1234 (application 123...), polling quickpay
 Set DISCORD_BOT_CLIENT_ID=123... in quickpay so invites add THIS bot.
-Registered 4 slash command(s).
+Registered 5 slash command(s).
 ```
 
-The health check line only appears with `HEALTH_PORT` set.
+The health check line only appears with `HEALTH_PORT` set. The commit is read
+from the `.git` folder next to `package.json` and shows `unknown` without one
+(for example in the Docker image), so the line proves which commit an update
+pulled.
 
 Then:
 
@@ -616,9 +625,10 @@ npm test
 ```
 
 Runs without Discord or quickpay: role safety, formatting, the delivery loop
-with fakes, durable state, the lock, config validation, the health check, and
-process tests that start two fake bots on one data directory and stop one with
-`SIGTERM`.
+with fakes, subscriptions, translations, the Bot design renderer, the buyer
+legal note, the quickpay API client, durable state, the lock, config
+validation, the health check, startup, and process tests that start two fake
+bots on one data directory and stop one with `SIGTERM`.
 
 ## Deploying a quickpay update
 
