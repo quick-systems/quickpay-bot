@@ -38,19 +38,21 @@ That means a compromised bot host leaks nothing that can move money.
 
 | Command | Where | Does |
 |---|---|---|
-| `/buy [code]` | servers only | Private shop panel: the server's products on sale (oldest first) with description, price, stock and access length, then a Stripe payment link for the one picked. Sold out products are shown crossed out but cannot be picked. The menu holds Discord's maximum of 25 entries for products that are not sold out (a subscription with a yearly price takes two). `code` is an optional discount code, case insensitive, applied to the product picked. A pay what you want product shows "Pay what you want, from <minimum>" and opens a form for the amount (between the seller's minimum and maximum), an optional public name (at most 32 characters) and an optional public message (at most 200 characters), with no links in either, before the payment link; discount codes do not apply to it. |
+| `/buy [code]` | servers only | Private shop panel: the server's products on sale (oldest first, then role subscriptions) with description, price, stock and access length, then a Stripe payment link for the one picked. Sold out products are shown crossed out but cannot be picked. The menu holds Discord's maximum of 25 entries for products that are not sold out (a subscription with a yearly price takes two). `code` is an optional discount code, case insensitive, applied to the product picked. A pay what you want product shows "Pay what you want, from <minimum>" and opens a form for the amount (between the seller's minimum and maximum), an optional public name (at most 32 characters) and an optional public message (at most 200 characters), with no links in either, before the payment link; a discount code is ignored for it. Subscriptions take no discount codes: with a code entered, picking one is refused. |
 | `/purchases` | servers only | Private list of your latest 15 purchases in this server: status, role end date, any codes you received (behind a spoiler) and the seller's message. |
 | `/subscriptions` | servers only | Private list of your role subscriptions in this server (up to 6): price, status and the next payment or end date, each with a **Manage subscription** button. |
-| `/help` | servers and DMs with the bot | Explains what quickpay is, lists the commands and names the plans (Free, Pro and Network). In a server the answer is visible to the channel. |
+| `/help` | servers and DMs with the bot | Explains what quickpay is, lists the other commands and says it is free to start with a small fee per sale, which Pro lowers and Network removes. In a server the answer is visible to the channel. |
 | `/dashboard` | servers and DMs with the bot | Private link to the seller dashboard (`QUICKPAY_API_URL/dash`). |
 
 If the server's shop is not ready (no seller linked, Stripe not connected or not
 finished), `/buy` says which one it is. quickpay limits a member to 5 checkouts
 a minute per server. Reopening `/buy` for the same product and code reuses the
-open payment link, which stays valid for 24 hours (31 minutes for products with
-unique codes or a buyer limit). When quickpay sends links to its terms and
-privacy policy, the payment link panel ends with a short note that the buyer
-is buying from the server's seller and quickpay runs the checkout.
+open payment link, except for pay what you want products and subscriptions,
+which get a new link each time. A link stays valid for 24 hours (31 minutes for
+products with unique codes or a buyer limit, and with a discount code that has a
+usage limit). When quickpay sends links to its terms and privacy policy, the
+payment link panel ends with a short note that the buyer is buying from the
+server's seller and quickpay runs the checkout.
 
 The bot also syncs join and leave events to the backend, so the dashboard always
 knows which servers it is in.
@@ -59,8 +61,9 @@ knows which servers it is in.
 
 Every message the bot writes (panels, DMs, `/purchases`, errors, `/help`,
 answers from quickpay) follows the server's language from the dashboard, one of
-19 locales in [`src/i18n.js`](src/i18n.js). Slash command descriptions follow
-each member's own Discord language. Texts a seller wrote, such as product names,
+19 locales in [`src/i18n.js`](src/i18n.js). Slash command descriptions, and
+`/help` and `/dashboard` used in a DM, follow each member's own Discord
+language. Texts a seller wrote, such as product names,
 delivery messages and custom panel texts, are sent as written.
 
 The look of the panels (colors, headings, separators, images, texts) comes from
@@ -126,6 +129,11 @@ refuses, and reports the reason to the dashboard, when:
 
 A permission bitfield it cannot read is treated as dangerous.
 
+quickpay runs the same checks on the last synced roles before it hands a sale to
+the bot. A role that fails there for anything but its position is left out and
+the sale is delivered without it. A role above the bot's keeps the sale waiting,
+checked again every 15 minutes.
+
 **The quickpay bot role must sit above every role it sells** in Server
 Settings, Roles. Discord refuses the grant otherwise, and the sale shows the
 reason in the dashboard until the role is moved.
@@ -137,7 +145,7 @@ seconds the bot asks for paid but undelivered sales and hands them out:
 
 1. Run the role safety checks and grant the role, if the product has one. A
    refusal is reported to the backend with a reason the seller can act on, and
-   the sale is retried with a growing delay (1 minute, doubling up to 15). The
+   the sale is retried with a growing delay (2 minutes, doubling up to 15). The
    backend stops after 40 attempts; the seller can redeliver from the
    dashboard. A buyer who left the server is reported the same way.
 2. Tell the backend the sale is delivered. For a timed role the reply carries
@@ -188,11 +196,12 @@ its own sale, but no longer makes a later sale for the same buyer and role
 count as a quickpay grant. Keep `data/` (or `BOT_STATE_FILE`) on persistent
 storage: if it is lost between a grant and its confirmation, the bot can no
 longer tell its own grant from a role the buyer already had, and a refund of
-that unconfirmed sale leaves the role in place. A missing file is logged at
-startup and the bot starts empty, so restore the file before starting the bot
-if it ever handed out roles. A file that exists but cannot be read or parsed is
-left untouched and pauses every role delivery and removal (checkout updates and
-notices keep going) until it is restored, or deliberately removed, and the bot
+that unconfirmed sale leaves the role in place. If `grants.json` and its marker
+`grants.json.used` are both missing, that is logged at startup and the bot
+starts empty, so restore the file before starting the bot if it ever handed out
+roles. If only `grants.json` is missing, or it cannot be read or parsed, the bot
+pauses every delivery and role removal (checkout updates and notices keep going)
+until the file is restored, or both files are deliberately removed, and the bot
 is restarted.
 
 If the backend holds the sale instead (`held` in a 409 reply, for example
@@ -460,7 +469,7 @@ folder (the one with `package.json`).
 
 | File | What | If lost |
 |---|---|---|
-| `grants.json` (+ `grants.json.used`) | Which roles the bot added for which sale, kept until quickpay confirms the sale or the removal. | Refunds of sales granted but not yet confirmed can leave the role in place. Role deliveries and removals pause until you restore it or deliberately start empty (see Delivery loop). |
+| `grants.json` (+ `grants.json.used`) | Which roles the bot added for which sale, kept until quickpay confirms the sale or the removal. | Refunds of sales granted but not yet confirmed can leave the role in place. Deliveries and role removals pause until you restore it or deliberately start empty (see Delivery loop). |
 | `notices.json` | Account notices that were DMed but not yet acknowledged. | Such a notice may be DMed twice. |
 | `removals.json` | Queued dispute role removals and servers the bot left. | A failed dispute removal is not retried. |
 | `bot.lock` | Single instance lock. | Nothing; it is recreated. Do not copy it into backups. |
@@ -470,7 +479,7 @@ over the old file, and the directory is flushed too, so a crash or power loss
 leaves either the old or the new version, never half a file. A damaged
 `notices.json` or `removals.json` is moved aside to
 `<name>.corrupt-<time>` with a warning; a damaged `grants.json` is left in place
-and pauses role work, as described above.
+and pauses deliveries and role removals, as described above.
 
 ## Single instance lock
 
@@ -659,7 +668,7 @@ invoice buttons simply stay away until the website has
 | [**quickpay-bot**](https://github.com/quick-systems/quickpay-bot) | This repo. |
 | [**quickshop**](https://github.com/quick-systems/quickshop) | A ready made storefront for Minecraft servers, on the same Stripe Connect plumbing. |
 | [**minecraft-plugin**](https://github.com/quick-systems/minecraft-plugin) | The plugin for Spigot, Paper, Folia and Velocity that delivers paid quickshop orders in game. |
-| [**quickshop-themes**](https://github.com/quick-systems/quickshop-themes) | Community CSS themes for quickshop storefronts. |
+| [**quickshop-themes**](https://github.com/quick-systems/quickshop-themes) | Community themes for quickshop storefronts. |
 
 ## License
 
