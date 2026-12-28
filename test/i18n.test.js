@@ -68,7 +68,7 @@ test("server answers from quickpay are translated, including the ones with numbe
   assert.equal(trKnown("en", "This product is sold out."), "This product is sold out.");
 });
 
-test("slash commands carry Discord localizations and user locales map back", () => {
+test("Discord locale codes map to bot languages and back", () => {
   const map = discordLocalizations("Buy a product from this server");
   assert.deepEqual(Object.keys(map).sort(), ["cs", "da", "de", "es-ES", "fi", "fr", "hu", "it", "ja", "nl", "no", "pl", "pt-BR", "ro", "sv-SE", "tr", "uk"]);
   assert.equal(localeFromDiscord("no"), "nb");

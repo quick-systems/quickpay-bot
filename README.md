@@ -61,10 +61,10 @@ knows which servers it is in.
 
 Every message the bot writes (panels, DMs, `/purchases`, errors, `/help`,
 answers from quickpay) follows the server's language from the dashboard, one of
-19 locales in [`src/i18n.js`](src/i18n.js). Slash command descriptions, and
-`/help` and `/dashboard` used in a DM, follow each member's own Discord
-language. Texts a seller wrote, such as product names,
-delivery messages and custom panel texts, are sent as written.
+19 locales in [`src/i18n.js`](src/i18n.js). `/help` and `/dashboard` used in a
+DM follow each member's own Discord language. Slash command descriptions are
+always English. Texts a seller wrote, such as product names, delivery messages
+and custom panel texts, are sent as written.
 
 The look of the panels (colors, headings, separators, images, texts) comes from
 the server's published Bot design in the dashboard, rendered by

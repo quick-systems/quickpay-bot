@@ -53,44 +53,39 @@ const { createGrantMemory } = require("./grants");
 const { createNoticeLog } = require("./notices");
 const { RETRY_MIN_MS, botMember, createDeliveryLoop } = require("./delivery");
 const { buildShop, money, parseTipChoice, purchasesBody, buyerLegalNotice, subscriptionLine } = require("./format");
-const { discordLocalizations, localeFromDiscord, tr, trKnown } = require("./i18n");
+const { localeFromDiscord, tr, trKnown } = require("./i18n");
 
 const POLL_MS = 15_000;
 const ROLE_SYNC_DEBOUNCE_MS = 5_000;
 const ROLE_SYNC_STAGGER_MS = 1_000;
 const SUBSCRIPTIONS_SHOWN = 6;
 
+// Command descriptions stay English for everyone; only the bot's replies follow the server language.
 const commands = [
   new SlashCommandBuilder()
     .setName("buy")
     .setDescription("Buy a product from this server")
-    .setDescriptionLocalizations(discordLocalizations("Buy a product from this server"))
     .setContexts(InteractionContextType.Guild)
     .addStringOption((o) =>
       o
         .setName("code")
         .setDescription("Discount code (optional)")
-        .setDescriptionLocalizations(discordLocalizations("Discount code (optional)"))
         .setRequired(false)
     ),
   new SlashCommandBuilder()
     .setName("purchases")
     .setDescription("See what you bought in this server")
-    .setDescriptionLocalizations(discordLocalizations("See what you bought in this server"))
     .setContexts(InteractionContextType.Guild),
   new SlashCommandBuilder()
     .setName("subscriptions")
     .setDescription("See and manage your subscriptions in this server")
-    .setDescriptionLocalizations(discordLocalizations("See and manage your subscriptions in this server"))
     .setContexts(InteractionContextType.Guild),
   new SlashCommandBuilder()
     .setName("help")
-    .setDescription("Learn how quickpay works")
-    .setDescriptionLocalizations(discordLocalizations("Learn how quickpay works")),
+    .setDescription("Learn how quickpay works"),
   new SlashCommandBuilder()
     .setName("dashboard")
-    .setDescription("Get your quickpay dashboard link")
-    .setDescriptionLocalizations(discordLocalizations("Get your quickpay dashboard link")),
+    .setDescription("Get your quickpay dashboard link"),
 ].map((c) => c.toJSON());
 
 let client = null;

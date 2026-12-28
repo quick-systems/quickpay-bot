@@ -66,8 +66,16 @@ test("every subscription text is translated in every language and keeps its plac
   }
   const command = commands.find((item) => item.name === "subscriptions");
   assert.ok(command, "/subscriptions is registered");
-  assert.equal(Object.keys(command.description_localizations).length, 17);
-  for (const value of Object.values(command.description_localizations)) assert.ok(value.length <= 100);
+});
+
+test("command descriptions are English in every Discord language", () => {
+  assert.equal(commands.length, 5);
+  for (const command of commands) {
+    for (const entry of [command, ...(command.options ?? [])]) {
+      assert.match(entry.description, /^[\x20-\x7e]{1,100}$/, entry.name);
+      assert.equal(Object.keys(entry.description_localizations ?? {}).length, 0, entry.name);
+    }
+  }
 });
 
 test("/buy lists a subscription with its monthly and yearly price and offers both in the menu", () => {
