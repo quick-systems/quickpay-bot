@@ -46,6 +46,7 @@ test("state lives in data/ under the working directory, like earlier versions", 
     assert.equal(defaults.grantFile, path.join(elsewhere, "data", "grants.json"));
     assert.equal(defaults.noticeFile, path.join(elsewhere, "data", "notices.json"));
     assert.equal(defaults.removalFile, path.join(elsewhere, "data", "removals.json"));
+    assert.equal(defaults.outboxFile, path.join(elsewhere, "data", "messages.json"));
     assert.equal(defaults.lockFile, path.join(elsewhere, "data", "bot.lock"));
 
     const legacy = statePaths({ BOT_STATE_FILE: "data/grants.json", BOT_NOTICE_FILE: "data/notices.json" });

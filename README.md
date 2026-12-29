@@ -317,7 +317,8 @@ on recent Node versions and is harmless.
 Put `DISCORD_TOKEN`, `BOT_SECRET` and `QUICKPAY_API_URL` in `/home/container/.env`
 (or in the egg's variables if it has them). Keep the existing `data/` folder:
 the bot reads `data/grants.json` and `data/notices.json` from it and creates any
-missing state file (`grants.json`, `notices.json`, `removals.json`) on start,
+missing state file (`grants.json`, `notices.json`, `removals.json`,
+`messages.json`) on start,
 without touching files that exist.
 
 To update, Stop the server, wait for `stopped, exit code 0` and Start it again
@@ -458,7 +459,8 @@ volumes:
 
 A missing required variable, an invalid URL or an invalid number stops the bot
 at startup with exit code 1 and a message that names the variable, never its
-value. `data/removals.json` and `data/bot.lock` always live in `DATA_DIR`.
+value. `data/removals.json`, `data/messages.json` and `data/bot.lock` always live in
+`DATA_DIR`.
 
 State paths work as in earlier versions: by default everything lives in
 `data/` under the directory the bot is started in, so an update that keeps the
@@ -472,12 +474,13 @@ folder (the one with `package.json`).
 | `grants.json` (+ `grants.json.used`) | Which roles the bot added for which sale, kept until quickpay confirms the sale or the removal. | Refunds of sales granted but not yet confirmed can leave the role in place. Deliveries and role removals pause until you restore it or deliberately start empty (see Delivery loop). |
 | `notices.json` | Account notices that were DMed but not yet acknowledged. | Such a notice may be DMed twice. |
 | `removals.json` | Queued dispute role removals and servers the bot left. | A failed dispute removal is not retried. |
+| `messages.json` | Delivery DMs that did not reach the buyer yet (sale, server and buyer IDs; never codes). They are retried for 3 days, also after a restart. | Those buyers get no DM and have to use `/purchases`. |
 | `bot.lock` | Single instance lock. | Nothing; it is recreated. Do not copy it into backups. |
 
 Every state write goes to a temp file, is flushed to disk with fsync, renamed
 over the old file, and the directory is flushed too, so a crash or power loss
 leaves either the old or the new version, never half a file. A damaged
-`notices.json` or `removals.json` is moved aside to
+`notices.json`, `removals.json` or `messages.json` is moved aside to
 `<name>.corrupt-<time>` with a warning; a damaged `grants.json` is left in place
 and pauses deliveries and role removals, as described above.
 
@@ -510,7 +513,7 @@ A healthy start logs, in this order:
 [start 1/6] quickpay-bot 2.0.0 (commit 1a2b3c4) on Node v22..., pid 7, working directory /app
 [start 2/6] configuration ok, quickpay API https://quickpay.kotelek.dev, data directory /app/data
 [start 3/6] single instance lock /app/data/bot.lock held by pid 7 on 3f2a...
-[start 4/6] state ready: /app/data/grants.json, /app/data/notices.json, /app/data/removals.json
+[start 4/6] state ready: /app/data/grants.json, /app/data/notices.json, /app/data/removals.json, /app/data/messages.json
 health check listening on 0.0.0.0:8080/health
 [start 5/6] logging in to Discord
 gateway shard 0 ready

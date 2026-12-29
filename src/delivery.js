@@ -6,6 +6,7 @@ const { divider, fromRender, message, panel } = require("./ui");
 const { DEFAULT_BOT_THEME, renderBotMessage } = require("./theme");
 const { channelOverwriteBits, describeError, roleProblem } = require("./safety");
 const { DIVIDER, deliveryBlocks, noticeBlocks, revocationBlocks } = require("./format");
+const { createOutbox } = require("./outbox");
 const { createRemovalQueue } = require("./removals");
 
 const DISCORD = {
@@ -22,6 +23,7 @@ const RETRY_MIN_MS = 60_000;
 const RETRY_MAX_MS = 15 * 60_000;
 const AWAIT_MAX_MS = 60 * 60_000;
 const NOTICES_PER_POLL = 20;
+const MESSAGES_PER_POLL = 10;
 const STATE_WARN_MS = 10 * 60_000;
 const ORPHAN_GIVE_UP_MS = 7 * 24 * 60 * 60_000;
 const DISPUTE_HOLDS = ["disputed", "dispute_lost"];
@@ -88,7 +90,7 @@ function withManage(documents, subscription) {
   return { ...(documents ?? {}), subscriptionId: subscription.id };
 }
 
-function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue = createRemovalQueue(null), themes = null }) {
+function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue = createRemovalQueue(null), outbox = createOutbox(null), themes = null }) {
   const themeFor = async (guildId) => (themes && guildId ? themes.get(guildId).catch(() => DEFAULT_BOT_THEME) : DEFAULT_BOT_THEME);
   const pendingInteractions = new Map();
   const awaitingCompletion = new Map();
@@ -256,10 +258,69 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
     await completeDelivery(d.sale_id, guild);
   }
 
+  // The buyer's DM for a delivered sale. A message Discord could not take now stays in the outbox for a later poll.
+  async function sendDeliveryMessage(saleId, { guildId, userId, product, serverName, grantsRole, roleExpiresAt, code, note, subscription }) {
+    const theme = await themeFor(guildId);
+    const documents = withManage(await purchaseDocuments(saleId).catch(() => null), subscription);
+    const blocks = deliveryBlocks({ locale: theme.locale, product, serverName, grantsRole, roleExpiresAt, code, message: note, subscription });
+    let dmSent = false;
+    try {
+      dmSent = await sendDm(userId, message(fromRender(themedDelivery(theme, product, blocks, documents))));
+    } catch (error) {
+      const again = outbox.defer(saleId);
+      console.error(`DM failed for sale ${saleId}, ${again ? "will retry" : "gave up, the buyer can use /purchases"}:`, error?.message || error);
+      return { dmSent, documents };
+    }
+    outbox.remove(saleId);
+    if (!dmSent) console.warn(`sale ${saleId} delivered, but the buyer's DMs are closed. They can use /purchases.`);
+    return { dmSent, documents };
+  }
+
+  // Messages left over from a failed DM or a restart. What the buyer bought is read again, so a sale that was refunded,
+  // disputed or never finished in the meantime sends nothing.
+  async function sendWaitingMessages() {
+    for (const [saleId, job] of outbox.due().slice(0, MESSAGES_PER_POLL)) {
+      if (stopping) return;
+      if (awaitingCompletion.has(saleId)) continue;
+      try {
+        const query = `guild_id=${encodeURIComponent(job.guildId)}&user_id=${encodeURIComponent(job.userId)}`;
+        const data = await api(`/api/bot/purchases?${query}`);
+        if (data.error || !Array.isArray(data.purchases)) {
+          outbox.defer(saleId);
+          continue;
+        }
+        const purchase = data.purchases.find((item) => item?.id === saleId);
+        if (!purchase || purchase.delivered !== true || purchase.refunded || purchase.disputed || purchase.dispute_lost || purchase.role_removed) {
+          outbox.remove(saleId);
+          continue;
+        }
+        const guild = purchase.grants_role ? await fetchGuild(job.guildId).catch(() => null) : null;
+        await sendDeliveryMessage(saleId, {
+          guildId: job.guildId,
+          userId: job.userId,
+          product: purchase.product,
+          serverName: guild?.name ?? null,
+          grantsRole: purchase.grants_role === true,
+          roleExpiresAt: purchase.role_expires_at,
+          code: purchase.code,
+          note: purchase.message,
+          subscription: job.subscription,
+        });
+      } catch (error) {
+        outbox.defer(saleId);
+        console.error(`delivery message for sale ${saleId} failed, will retry:`, describeError(error));
+      }
+    }
+  }
+
   async function completeDelivery(saleId, knownGuild = null) {
     const entry = awaitingCompletion.get(saleId);
     if (!entry) return { error: false };
     const { d } = entry;
+
+    // Written before the sale is marked delivered: after that quickpay no longer lists it, so a crash or a Discord
+    // outage would leave the buyer without a message.
+    if (d.silent !== true) outbox.add(d.sale_id, { guildId: d.guild_id, userId: d.discord_user_id, subscription: subscriptionOf(d) });
 
     const done = await api("/api/bot/deliveries/complete", {
       method: "POST",
@@ -274,6 +335,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
     deliveryRetry.delete(d.sale_id);
 
     if (done.refunded) {
+      outbox.remove(d.sale_id);
       if (d.grant_role_id && entry.alreadyHad === false) {
         console.warn(`sale ${d.sale_id} was refunded before delivery finished. Nothing was sent and its role is queued for removal.`);
       } else {
@@ -284,6 +346,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
     }
     grantMemory.forget(d.sale_id);
     if (done.held === true) {
+      outbox.remove(d.sale_id);
       console.warn(`sale ${d.sale_id} was delivered before but is now held: ${done.message}. Nothing was sent.`);
       return done;
     }
@@ -295,27 +358,17 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
     let guild = knownGuild;
     if (d.grant_role_id && !guild) guild = await fetchGuild(d.guild_id).catch(() => null);
 
-    const deliveryTheme = await themeFor(d.guild_id);
-    const subscription = subscriptionOf(d);
-    const documents = withManage(await purchaseDocuments(d.sale_id).catch(() => null), subscription);
-    const blocks = deliveryBlocks({
-      locale: deliveryTheme.locale,
+    const { dmSent, documents } = await sendDeliveryMessage(d.sale_id, {
+      guildId: d.guild_id,
+      userId: d.discord_user_id,
       product: d.product,
       serverName: guild?.name ?? null,
       grantsRole: Boolean(d.grant_role_id),
       roleExpiresAt: done.role_expires_at,
       code: d.delivery_code,
-      message: d.delivery_message,
-      subscription,
+      note: d.delivery_message,
+      subscription: subscriptionOf(d),
     });
-
-    let dmSent = false;
-    try {
-      dmSent = await sendDm(d.discord_user_id, message(fromRender(themedDelivery(deliveryTheme, d.product, blocks, documents))));
-    } catch (error) {
-      console.error(`DM failed for sale ${d.sale_id}:`, error?.message || error);
-    }
-    if (!dmSent) console.warn(`sale ${d.sale_id} delivered, but the buyer's DMs are closed. They can use /purchases.`);
 
     const key = pendingKey(d.pay_link_id, d.discord_user_id, d.guild_id);
     const pending = key ? pendingInteractions.get(key) : null;
@@ -330,6 +383,7 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
   }
 
   async function holdDelivery({ d, added }, done) {
+    outbox.remove(d.sale_id);
     awaitingCompletion.delete(d.sale_id);
     deliveryRetry.delete(d.sale_id);
     console.warn(`sale ${d.sale_id} is held and was not delivered: ${done.message}`);
@@ -624,6 +678,8 @@ function createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue 
   }
 
   async function finishTick(data) {
+    await sendWaitingMessages();
+
     const listedNotices = new Set(
       (Array.isArray(data.notices) ? data.notices : []).map((notice) => notice?.id).filter(Boolean)
     );
