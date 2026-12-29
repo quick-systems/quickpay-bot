@@ -9,6 +9,7 @@ const path = require("node:path");
 const { createDeliveryLoop } = require("../src/delivery");
 const { createGrantMemory } = require("../src/grants");
 const { createNoticeLog } = require("../src/notices");
+const { createOutbox } = require("../src/outbox");
 const { createRemovalQueue } = require("../src/removals");
 
 const GUILD = "100000000000000001";
@@ -66,6 +67,7 @@ function world({ holds = false, dmCode = null } = {}) {
     users: {
       fetch: async (id) => ({
         send: async (payload) => {
+          if (hooks.dm) await hooks.dm(payload);
           if (dmCode) throw Object.assign(new Error("Cannot send messages to this user"), { code: dmCode });
           dms.push({ id, payload });
         },
@@ -84,11 +86,13 @@ function world({ holds = false, dmCode = null } = {}) {
   const grantFile = path.join(dir, "grants.json");
   const noticeFile = path.join(dir, "notices.json");
   const removalFile = path.join(dir, "removals.json");
+  const outboxFile = path.join(dir, "messages.json");
   const build = () => {
     const grantMemory = createGrantMemory(grantFile);
     const noticeLog = createNoticeLog(noticeFile);
     const removalQueue = createRemovalQueue(removalFile);
-    return { grantMemory, noticeLog, removalQueue, loop: createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue }) };
+    const outbox = createOutbox(outboxFile);
+    return { grantMemory, noticeLog, removalQueue, outbox, loop: createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue, outbox }) };
   };
   let current = build();
 
@@ -107,7 +111,11 @@ function world({ holds = false, dmCode = null } = {}) {
     get loop() {
       return current.loop;
     },
+    get outbox() {
+      return current.outbox;
+    },
     removalFile,
+    outboxFile,
     list(next) {
       listing = { deliveries: [], revocations: [], notices: [], ...next };
     },
@@ -1152,6 +1160,122 @@ test("the delivery loop stops between items and reports its last successful poll
     assert.equal(w.calls.length, before);
   } finally {
     restore();
+    w.close();
+  }
+});
+
+const PURCHASES = `/api/bot/purchases?guild_id=${GUILD}&user_id=${BUYER}`;
+const purchase = (id, extra = {}) => ({
+  id,
+  product: "VIP",
+  delivered: true,
+  refunded: false,
+  disputed: false,
+  dispute_lost: false,
+  role_removed: false,
+  grants_role: true,
+  role_expires_at: null,
+  code: "SECRET-CODE",
+  message: null,
+  ...extra,
+});
+
+// Runs `body` with the clock moved, so a waiting message is due.
+async function afterWait(ms, body) {
+  const real = Date.now;
+  Date.now = () => real() + ms;
+  try {
+    await body();
+  } finally {
+    Date.now = real;
+  }
+}
+
+for (const restart of [false, true]) {
+  test(`a delivery message Discord could not take is sent again${restart ? " after a restart" : ""}, with the code read anew`, async () => {
+    const restore = quiet();
+    const w = world();
+    try {
+      w.hooks.dm = async () => {
+        throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+      };
+      w.list({ deliveries: [delivery("sale_m", { delivery_code: "SECRET-CODE" })] });
+      await w.tick();
+      assert.equal(w.dms.length, 0);
+      assert.equal(w.outbox.has("sale_m"), true);
+      assert.doesNotMatch(fs.readFileSync(w.outboxFile, "utf8"), /SECRET/, "the code is never written to disk");
+
+      w.hooks.dm = null;
+      w.list({});
+      if (restart) w.restart();
+      await w.tick();
+      assert.equal(w.dms.length, 0, "not before its time");
+      w.reply(PURCHASES, { error: false, purchases: [purchase("sale_other"), purchase("sale_m")] });
+      await afterWait(5 * 60_000, () => w.tick());
+      assert.equal(w.dms.length, 1);
+      assert.match(JSON.stringify(w.dms[0].payload.components[0].toJSON()), /SECRET-CODE/);
+      assert.equal(w.outbox.has("sale_m"), false);
+      await afterWait(10 * 60_000, () => w.tick());
+      assert.equal(w.dms.length, 1, "sent once");
+    } finally {
+      restore();
+      w.close();
+    }
+  });
+}
+
+test("a crash right after a sale was marked delivered still gets the buyer their message", async () => {
+  const restore = quiet();
+  const w = world();
+  try {
+    w.reply("/api/bot/deliveries/complete", { error: true, status: 0, message: "offline" });
+    w.list({ deliveries: [delivery("sale_c")] });
+    await w.tick();
+    w.restart();
+    w.list({});
+    w.reply(PURCHASES, { error: false, purchases: [purchase("sale_c")] });
+    await afterWait(5 * 60_000, () => w.tick());
+    assert.equal(w.dms.length, 1);
+  } finally {
+    restore();
+    w.close();
+  }
+});
+
+test("a waiting message is dropped when the sale was refunded, disputed or never finished", async () => {
+  const restore = quiet();
+  const w = world();
+  try {
+    for (const extra of [{ refunded: true }, { disputed: true }, { dispute_lost: true }, { delivered: false }, { role_removed: true }]) {
+      w.outbox.add("sale_x", { guildId: GUILD, userId: BUYER });
+      w.reply(PURCHASES, { error: false, purchases: [purchase("sale_x", extra)] });
+      await afterWait(5 * 60_000, () => w.tick());
+      assert.equal(w.outbox.has("sale_x"), false, JSON.stringify(extra));
+    }
+    assert.equal(w.dms.length, 0);
+  } finally {
+    restore();
+    w.close();
+  }
+});
+
+test("closed DMs, refunds and silent renewals leave nothing waiting", async () => {
+  const restore = quiet();
+  const closed = world({ dmCode: 50007 });
+  const w = world();
+  try {
+    closed.list({ deliveries: [delivery("sale_1")] });
+    await closed.tick();
+    assert.equal(closed.outbox.has("sale_1"), false);
+    w.reply("/api/bot/deliveries/complete", { error: false, refunded: true });
+    w.list({ deliveries: [delivery("sale_2"), delivery("sale_3", { silent: true })] });
+    await w.tick();
+    assert.equal(w.outbox.has("sale_2"), false);
+    assert.equal(w.outbox.has("sale_3"), false);
+    assert.equal(w.dms.length, 0);
+  } finally {
+    restore();
+    closed.close();
     w.close();
   }
 });

@@ -31,6 +31,7 @@ function statePaths(env = process.env, cwd = process.cwd()) {
     grantFile: stateFile ? resolveIn(cwd, stateFile) : path.join(dataDir, "grants.json"),
     noticeFile: noticeFile ? resolveIn(cwd, noticeFile) : path.join(dataDir, "notices.json"),
     removalFile: path.join(dataDir, "removals.json"),
+    outboxFile: path.join(dataDir, "messages.json"),
     lockFile: path.join(dataDir, "bot.lock"),
   };
 }

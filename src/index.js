@@ -44,6 +44,7 @@ function gitCommit() {
 const { LockError, acquireLock } = require("./lock");
 const { createLifecycle } = require("./lifecycle");
 const { startHealthServer } = require("./health");
+const { createOutbox } = require("./outbox");
 const { createRemovalQueue } = require("./removals");
 const { divider, ephemeral, errorPanel, fromRender, linkSection, message, panel } = require("./ui");
 const { manageBlock, renderBotMessage } = require("./theme");
@@ -634,10 +635,11 @@ async function start({
   const grantMemory = createGrantMemory(config.grantFile);
   const noticeLog = createNoticeLog(config.noticeFile);
   const removalQueue = createRemovalQueue(config.removalFile);
-  console.log(`[start 4/6] state ready: ${config.grantFile}, ${config.noticeFile}, ${config.removalFile}`);
+  const outbox = createOutbox(config.outboxFile);
+  console.log(`[start 4/6] state ready: ${config.grantFile}, ${config.noticeFile}, ${config.removalFile}, ${config.outboxFile}`);
 
   client = createClient();
-  const loop = createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue, themes });
+  const loop = createDeliveryLoop({ client, api, grantMemory, noticeLog, removalQueue, outbox, themes });
   releaseRetries = loop.releaseRetries;
   rememberCheckout = loop.rememberCheckout;
 
@@ -680,6 +682,7 @@ async function start({
   lifecycle.onFinal("flush state", () => {
     noticeLog.flush();
     removalQueue.flush();
+    outbox.flush();
   });
   lifecycle.onFinal("close Discord connection", () => client.destroy());
   lifecycle.onFinal("close health server", () => healthServer?.close());
